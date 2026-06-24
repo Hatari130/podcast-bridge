@@ -54,6 +54,7 @@ BCUT_API_REQ_UPLOAD = BCUT_API_BASE_URL + "/resource/create"
 BCUT_API_COMMIT_UPLOAD = BCUT_API_BASE_URL + "/resource/create/complete"
 BCUT_API_CREATE_TASK = BCUT_API_BASE_URL + "/task"
 BCUT_API_QUERY_RESULT = BCUT_API_BASE_URL + "/task/result"
+BCUT_MODEL_ID = "8"
 JIANYING_SIGN_URL = "https://asrtools-update.bkfeng.top/sign"
 JIANYING_API_BASE_URL = "https://lv-pc-api-sinfonlinec.ulikecam.com"
 ASR_PROVIDERS = ("bcut", "jianying")
@@ -751,7 +752,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
             "name": "audio.mp3",
             "size": len(file_binary),
             "ResourceFileType": "mp3",
-            "model_id": "8",
+            "model_id": BCUT_MODEL_ID,
         },
         headers=headers,
         timeout=60,
@@ -787,7 +788,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
             "ResourceId": upload_info.get("resource_id"),
             "Etags": ",".join(etags) if etags else "",
             "UploadId": upload_info.get("upload_id"),
-            "model_id": "8",
+            "model_id": BCUT_MODEL_ID,
         },
         headers=headers,
         timeout=60,
@@ -799,7 +800,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
     task_resp, _ = http_json_request(
         BCUT_API_CREATE_TASK,
         method="POST",
-        json_body={"resource": download_url, "model_id": "8"},
+        json_body={"resource": download_url, "model_id": BCUT_MODEL_ID},
         headers=headers,
         timeout=60,
     )
@@ -810,7 +811,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
     for poll in range(1, 901):
         result_resp, _ = http_json_request(
             BCUT_API_QUERY_RESULT,
-            params={"model_id": 7, "task_id": task_id},
+            params={"model_id": BCUT_MODEL_ID, "task_id": task_id},
             headers=headers,
             timeout=60,
         )
@@ -1089,19 +1090,25 @@ def transcribe_with_provider(
     mono_path: Path,
     duration: float,
     workdir: Path,
-) -> list[tuple[float, float, str]]:
+) -> tuple[list[tuple[float, float, str]], str]:
     if settings.asr_provider == "bcut":
-        return transcribe_with_bcut_chunked(settings, mono_path, duration, workdir)
+        try:
+            return transcribe_with_bcut_chunked(settings, mono_path, duration, workdir), "bcut"
+        except Exception as e:
+            log(f"⚠️  BcutASR 失败,自动切换到 JianYingASR: {e}")
+            return transcribe_with_jianying(mono_path, duration), "jianying"
     if settings.asr_provider == "jianying":
-        return transcribe_with_jianying(mono_path, duration)
+        return transcribe_with_jianying(mono_path, duration), "jianying"
     raise RuntimeError(f"未知 ASR provider: {settings.asr_provider}")
 
-def provider_display_name(settings: Settings) -> str:
-    if settings.asr_provider == "bcut":
+def provider_display_name(provider: str | Settings) -> str:
+    if isinstance(provider, Settings):
+        provider = provider.asr_provider
+    if provider == "bcut":
         return "BcutASR (必剪)"
-    if settings.asr_provider == "jianying":
+    if provider == "jianying":
         return "JianYingASR (剪映)"
-    return settings.asr_provider
+    return provider
 
 # ============================================================
 # Step 4: 清洗和章节
@@ -1267,7 +1274,7 @@ def transcribe_episode(
         log(f"   ⏱ 转码耗时: {time.time() - t2:.1f}s")
 
         t4 = time.time()
-        segments = transcribe_with_provider(settings, mono_path, duration, workdir)
+        segments, actual_provider = transcribe_with_provider(settings, mono_path, duration, workdir)
         log(f"   ⏱ 转录耗时: {time.time() - t4:.1f}s")
 
         if clean:
@@ -1292,7 +1299,7 @@ def transcribe_episode(
             source_url,
             duration,
             segments,
-            provider_display_name(settings),
+            provider_display_name(actual_provider),
             chapters=chapters if chapters_enabled else None,
         )
 
@@ -1311,7 +1318,7 @@ def transcribe_episode(
             duration=duration,
             segments=segments,
             transcript_text=transcript_text,
-            model=provider_display_name(settings),
+            model=provider_display_name(actual_provider),
         )
 
     finally:
