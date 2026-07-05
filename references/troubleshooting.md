@@ -9,6 +9,7 @@ Use this reference when commands fail, output encoding breaks, or the user asks 
 | Cannot extract audio URL | Confirm the input is an episode URL, not a podcast homepage. |
 | Preflight fails | Follow the printed hints. Common causes are missing `ffmpeg` or `ffprobe`. |
 | BcutASR timeout or failure | Retry later or switch to `--asr-provider jianying`. |
+| BcutASR fails near the end of a 4h+ episode | Keep the default two-part long-audio pre-split enabled, or rerun with `--long-audio-parts 2 --free-asr-workers 1`. |
 | JianYingASR timeout or failure | Retry later or switch to `--asr-provider bcut`. |
 | HTTP 429 | Rate limited; retry later. |
 | `ffmpeg Invalid data` | Audio download may be incomplete; rerun. |

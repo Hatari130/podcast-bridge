@@ -74,6 +74,10 @@ python transcribe.py rss transcribe "<podcast-name>" "#12" --chapters
 | `--free-asr-chunk-minutes N` | Long-audio chunk size for free ASR; default is 10 minutes. |
 | `--free-asr-overlap-seconds N` | Chunk overlap for free ASR; default is 10 seconds. |
 | `--free-asr-workers N` | Chunk transcription concurrency; default is 3. |
+| `--long-audio-threshold-minutes N` | Pre-split audio longer than this before Bcut chunking; default is 240 minutes, `0` disables. |
+| `--long-audio-parts N` | Split very long audio into this many large FFmpeg parts before ASR; default is 2. |
+| `--long-audio-part-minutes N` | Fallback large FFmpeg part length when `--long-audio-parts 0`; default is 90 minutes. |
+| `--long-audio-overlap-seconds N` | Overlap between large FFmpeg parts; default is 30 seconds. |
 | `--clean` / `--no-clean` | Enable or disable terminology cleanup. |
 | `--keep-audio` | Keep temporary audio files. |
 | `--output PATH` | Set transcript output path. |
