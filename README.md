@@ -44,6 +44,8 @@ podcast-bridge/
 
 ## 第一次使用
 
+不配置本地 `python` / `ffmpeg` 环境，可直接[在浏览器中运行 podcast-bridge 转录小宇宙单集或 RSS](https://socialistic.ai/zh/skill/podcast-bridge-30f58b?utm_source=github&utm_medium=readme&utm_campaign=20261209-audio-transcription&utm_content=hyperlink)（默认免 API Key，转录结果同样不区分说话人；无音频 URL 的 RSS 单集仅入库标题与简介）。
+
 把github链接发给 Agent ,跟 Agent 说一句就行：
 
 ```text
