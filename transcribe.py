@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import difflib
-import re
 
 try:
     import jieba
@@ -43,6 +42,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -99,7 +99,6 @@ TERM_REPLACEMENTS = [
     ("ge upub", "GitHub"),
     ("chGP", "ChatGPT"),
     ("versel", "Vercel"),
-    ("superb", "Supabase"),
     ("poli market", "Polymarket"),
     ("po market", "Polymarket"),
     ("pomarket", "Polymarket"),
@@ -201,7 +200,7 @@ def load_config(path: str | None) -> tuple[dict, Path | None]:
         if not candidate.exists():
             continue
         try:
-            data = json.loads(candidate.read_text(encoding="utf-8"))
+            data = json.loads(candidate.read_text(encoding="utf-8-sig"))
         except json.JSONDecodeError as e:
             raise ValueError(f"配置文件 JSON 格式错误: {candidate} ({e})") from None
         if not isinstance(data, dict):
@@ -222,7 +221,7 @@ def config_output_path(path: str | None) -> Path:
     return Path(path).expanduser() if path else Path.cwd() / "config.json"
 
 def init_config(path: str | None, *, force: bool = False) -> int:
-    """交互式生成 config.json。"""
+    """按默认值生成 config.json。"""
     output = config_output_path(path)
     if output.exists() and not force:
         log(f"⚠️  配置文件已存在: {output.resolve()}")
@@ -392,11 +391,13 @@ def build_settings(args: argparse.Namespace, config: dict) -> Settings:
 # Step 1: 解析小宇宙页面
 # ============================================================
 
-XYZ_EPISODE_RE = re.compile(r"xiaoyuzhoufm\.com/episode/[a-f0-9]+", re.IGNORECASE)
+XYZ_EPISODE_RE = re.compile(
+    r"https?://(?:www\.)?xiaoyuzhoufm\.com/episode/[a-f0-9]+/?(?:[?#].*)?", re.IGNORECASE
+)
 
 def fetch_page(url: str) -> str:
     """抓取小宇宙 episode 页面 HTML"""
-    if not XYZ_EPISODE_RE.search(url):
+    if not XYZ_EPISODE_RE.fullmatch(url):
         raise ValueError(
             f"链接不是 episode 页面: {url}\n"
             "正确格式: https://www.xiaoyuzhoufm.com/episode/<id>"
@@ -420,7 +421,7 @@ class EpisodeMeta:
 def parse_episode(html: str) -> EpisodeMeta:
     """从页面 HTML 提取标题和音频 URL"""
     audio_match = re.search(
-        r'https://media\.xyzcdn\.net/[^"\']+\.(?:m4a|mp3)',
+        r'https://media\.xyzcdn\.net/[^"\'\s<>?]+\.(?:m4a|mp3)(?:\?[^"\'\s<>]*)?',
         html,
     )
     if not audio_match:
@@ -428,7 +429,7 @@ def parse_episode(html: str) -> EpisodeMeta:
             "无法从页面提取音频 URL。可能页面结构变了,"
             "或者你给的链接不是 episode 页(比如是 podcast 主页)。"
         )
-    audio_url = audio_match.group(0)
+    audio_url = html_lib.unescape(audio_match.group(0))
 
     title = None
     og = re.search(
@@ -452,7 +453,11 @@ def parse_episode(html: str) -> EpisodeMeta:
     if site:
         podcast = site.group(1)
 
-    return EpisodeMeta(title=title.strip(), audio_url=audio_url, podcast=podcast)
+    return EpisodeMeta(
+        title=html_lib.unescape(title.strip()),
+        audio_url=audio_url,
+        podcast=html_lib.unescape(podcast) if podcast else None,
+    )
 
 # ============================================================
 # Step 1.5: 启动前自检
@@ -483,7 +488,7 @@ def run_preflight(
     else:
         log("   ✓ config.json: 未找到也可运行，默认免费 ASR 不需要额外配置")
 
-    log(f"   ✓ ASR: {settings.asr_provider} 免费免配置")
+    log(f"   云端识别: {settings.asr_provider}（自检不上传音频，不测试服务连通性）")
 
     for command in ("ffmpeg", "ffprobe"):
         err = check_command(command)
@@ -515,6 +520,8 @@ def run_preflight(
 
 def download(url: str, dst: Path) -> None:
     """下载音频文件"""
+    if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
+        raise ValueError("音频链接必须使用 HTTP 或 HTTPS")
     log("⬇️  下载音频...")
     req = urllib.request.Request(
         url,
@@ -1292,11 +1299,8 @@ def transcribe_with_provider(
     workdir: Path,
 ) -> tuple[list[tuple[float, float, str]], str]:
     if settings.asr_provider == "bcut":
-        try:
-            return transcribe_with_bcut_long_parts(settings, mono_path, duration, workdir), "bcut"
-        except Exception as e:
-            log(f"⚠️  BcutASR 失败,自动切换到 JianYingASR: {e}")
-            return transcribe_with_jianying(mono_path, duration), "jianying"
+        # Only send audio to the selected service, including when a request fails.
+        return transcribe_with_bcut_long_parts(settings, mono_path, duration, workdir), "bcut"
     if settings.asr_provider == "jianying":
         return transcribe_with_jianying(mono_path, duration), "jianying"
     raise RuntimeError(f"未知 ASR provider: {settings.asr_provider}")
@@ -1323,33 +1327,12 @@ def clean_transcript_text(text: str) -> str:
     return cleaned.strip()
 
 def infer_chapter_title(text: str) -> str:
-    rules = [
-        (("模型", "创业", "价值"), "AI 模型冲击下的软件创业焦虑"),
-        (("内部", "小工具", "自己用"), "AI coding 让个人小工具变多"),
-        (("基建", "后端", "部署"), "基建决定从想法到产品的速度"),
-        (("对话", "拒绝", "画像"), "与 agent 的对话成为新的差异"),
-        (("模型公司", "价值", "工具"), "模型公司拿走通用生产力价值"),
-        (("中型公司", "哑铃", "OPC"), "软件行业走向哑铃型结构"),
-        (("情绪价值", "体验", "审美"), "长尾产品更像体验和文化作品"),
-        (("容器", "平台", "消费"), "新创作形态需要新的容器"),
-        (("视频", "内容", "消费"), "小产品开始具备内容属性"),
-        (("社区", "连接", "回应"), "maker 社区的连接价值"),
-        (("回想", "回报", "创作者"), "从回应到回想再到回报"),
-        (("意义感", "impact", "影响"), "特殊性和 impact 比普遍性更重要"),
-        (("投资", "小型", "文化产业"), "软件投资可能更像文化产业"),
-        (("交易", "策略", "Polymarket"), "AI 策略和预测市场的经济回报"),
-        (("Web3", "token", "crypto"), "Web3 提供更直接的价值转化路径"),
-        (("增长", "发现", "attention"), "平台需要解决发现和增长"),
-    ]
-    for keywords, title in rules:
-        if any(keyword in text for keyword in keywords):
-            return title
-
+    """摘录当前时间窗口中的原话，避免用预设主题替代节目内容。"""
     sentences = [s.strip() for s in re.split(r"[。！？!?]", text) if len(s.strip()) >= 8]
     if sentences:
         candidate = sentences[0]
         return candidate[:28] + ("..." if len(candidate) > 28 else "")
-    return "本段讨论"
+    return text.strip()[:28] or "本段讨论"
 
 def build_chapters(
     segments: list[tuple[float, float, str]],
@@ -1513,17 +1496,17 @@ def transcribe_episode(
 
         before_coalesce = len(segments)
         segments = coalesce_segments(segments, max_seconds=settings.segment_seconds)
+        if not segments:
+            raise RuntimeError("语音识别没有返回有效文字，未生成或覆盖转录稿。")
         if len(segments) != before_coalesce:
             log(f"🧩 合并短句: {before_coalesce} 段 -> {len(segments)} 段")
-
-        chapters = build_chapters(segments, window_seconds=chapter_window) if (chapters_enabled or summary_mode) else []
 
         if output_path is None:
             output_path = Path.cwd() / f"{sanitize_filename(meta.title)}.md"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         model_name = provider_display_name(actual_provider)
         output_paths: tuple[Path, ...]
-        if should_split_long_audio_output(settings, duration):
+        if should_split_long_audio_output(settings, duration) and len(segments) > 1:
             first_segments, second_segments, midpoint = split_segments_in_halves(segments, duration)
             first_path = part_output_path(output_path, "上集")
             second_path = part_output_path(output_path, "下集")
@@ -1559,7 +1542,7 @@ def transcribe_episode(
                 duration,
                 segments,
                 model_name,
-                chapters=chapters if chapters_enabled else None,
+                chapters=build_chapters(segments, window_seconds=chapter_window) if chapters_enabled else None,
             )
             output_paths = (output_path,)
 
@@ -1633,20 +1616,32 @@ def subscriptions_json_path(config_path: Path | None) -> Path:
     return Path.cwd() / "subscriptions.json"
 
 def load_subscriptions_json(path: Path) -> list[dict]:
-    """读取 subscriptions.json，文件不存在或格式错误时返回空列表。"""
+    """只有文件不存在时才视作空清单，避免覆盖损坏的订阅。"""
     if not path.exists():
         return []
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, list):
-            return data
-    except (json.JSONDecodeError, OSError):
-        pass
-    return []
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"订阅清单无法解析，请先修复 {path}: {exc}") from None
+    if not isinstance(data, list) or not all(
+        isinstance(item, dict) and all(
+            isinstance(item.get(key), str) and item[key].strip() for key in ("name", "rss_url")
+        ) for item in data
+    ):
+        raise ValueError(f"订阅清单应为含 name 和 rss_url 的对象数组: {path}")
+    return data
 
 def save_subscriptions_json(path: Path, subs: list[dict]) -> None:
     """写入 subscriptions.json，人类可读格式（缩进 2，ensure_ascii=False）。"""
-    path.write_text(json.dumps(subs, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    temp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp_path = Path(temp.name)
+    try:
+        with temp:
+            json.dump(subs, temp, indent=2, ensure_ascii=False)
+            temp.write("\n")
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 def upsert_subscription_json(config_path: Path | None, name: str, rss_url: str, *, last_synced: str | None = None) -> None:
     """在 subscriptions.json 中添加或更新一条订阅记录。"""
@@ -1772,6 +1767,8 @@ def upsert_episode_fts(
         return
 
 def fetch_text(url: str, *, timeout: int = 30) -> str:
+    if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
+        raise ValueError("RSS 链接必须使用 HTTP 或 HTTPS")
     req = urllib.request.Request(
         url,
         headers={
@@ -1866,7 +1863,14 @@ def first_episode_url(item: ET.Element) -> str | None:
     return None
 
 def parse_rss_feed(xml_text: str) -> tuple[str | None, list[FeedEpisode]]:
-    root = ET.fromstring(xml_text)
+    if re.match(r"(?i)^[\s\ufeff]*<(?:!doctype\s+html|html\b)", xml_text):
+        raise ValueError("订阅源返回了 HTML 网页，请检查 RSS 地址或网络访问限制。")
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"RSS / Atom XML 解析失败: {exc}") from None
+    if local_tag(root.tag).lower() not in {"rss", "rdf", "feed"}:
+        raise ValueError("返回的 XML 不是 RSS 或 Atom 订阅源，请核对链接。")
     channel = next((node for node in root.iter() if local_tag(node.tag) == "channel"), None)
     podcast_title = child_text(channel, "title") if channel is not None else child_text(root, "title")
 
@@ -1941,7 +1945,6 @@ def add_subscription(conn: sqlite3.Connection, name: str, rss_url: str) -> sqlit
         """,
         (name, rss_url, now, now),
     )
-    conn.commit()
     return get_required_subscription(conn, name)
 
 def sync_subscription(
@@ -1994,7 +1997,6 @@ def sync_subscription(
         "UPDATE subscriptions SET updated_at = ? WHERE id = ?",
         (now, subscription["id"]),
     )
-    conn.commit()
     return new_count, updated_count
 
 def list_episodes(
@@ -2035,7 +2037,18 @@ def find_episode_by_selector(
     subscription_id: int,
     selector: str,
 ) -> sqlite3.Row | None:
-    normalized = selector.strip().lstrip("#")
+    normalized = selector.strip()
+    if normalized.startswith("#"):
+        # A displayed #id must never resolve to another episode with that number.
+        row_id = normalized[1:]
+        if not row_id.isdecimal():
+            return None
+        return conn.execute(
+            "SELECT * FROM episodes WHERE subscription_id = ? AND id = ?",
+            (subscription_id, int(row_id)),
+        ).fetchone()
+    if not normalized:
+        return None
     if normalized.isdigit():
         row = conn.execute(
             """
@@ -2057,11 +2070,11 @@ def find_episode_by_selector(
     return conn.execute(
         """
         SELECT * FROM episodes
-        WHERE subscription_id = ? AND guid LIKE ?
+        WHERE subscription_id = ? AND instr(guid, ?) = 1
         ORDER BY published_at DESC, id DESC
         LIMIT 1
         """,
-        (subscription_id, normalized + "%"),
+        (subscription_id, normalized),
     ).fetchone()
 
 def default_rss_transcript_path(root: Path, podcast_name: str, episode: sqlite3.Row) -> Path:
@@ -2105,7 +2118,9 @@ def update_episode_after_transcribe(
 
 def query_terms(query: str) -> list[str]:
     terms = [term.strip() for term in re.split(r"\s+", query) if term.strip()]
-    return terms or [query.strip()]
+    if not terms:
+        raise ValueError("请输入至少一个检索词")
+    return terms
 
 def matched_terms(text: str, terms: list[str]) -> list[str]:
     lowered = text.lower()
@@ -2139,37 +2154,71 @@ def search_snippets(text: str, terms: list[str], limit: int = 2) -> list[str]:
 def print_episode_rows(rows: list[sqlite3.Row]) -> None:
     for row in rows:
         status = "已入库" if row["status"] == "indexed" and row["transcript_text"] else "未转录"
-        print(f"[{episode_label(row)}] {format_date(row['published_at'])} {status} {row['title']}")
+        number = f" 第{row['episode_no']}期" if row["episode_no"] else ""
+        print(f"[#{row['id']}]{number} {format_date(row['published_at'])} {status} {row['title']}")
 
 def rss_add(args: argparse.Namespace, config: dict, config_path: Path | None = None) -> int:
     root = library_root(config, args.library_dir, config_path)
-    with open_library(root) as conn:
+    if not args.name.strip() or urllib.parse.urlsplit(args.rss_url).scheme not in {"http", "https"}:
+        raise ValueError("请提供节目名称和 HTTP 或 HTTPS 订阅地址。")
+    with closing(open_library(root)) as conn, conn:
         subscription = add_subscription(conn, args.name, args.rss_url)
-    upsert_subscription_json(config_path, args.name, args.rss_url)
+        upsert_subscription_json(config_path, args.name, args.rss_url)
     print(f"已添加 RSS: {subscription['name']}")
     print(f"库目录: {root.resolve()}")
     return 0
 
+def sync_feed(
+    conn: sqlite3.Connection,
+    config_path: Path | None,
+    name: str,
+    *,
+    limit: int,
+    days: int | None = None,
+    catalog_url: str | None = None,
+) -> tuple[str | None, int, int] | None:
+    """目录导入只做首次同步。优先保留用户在本地配置的 RSS 地址。"""
+    existing = get_subscription(conn, name)
+    if existing:
+        if catalog_url and conn.execute(
+            "SELECT 1 FROM episodes WHERE subscription_id = ? LIMIT 1", (existing["id"],)
+        ).fetchone():
+            return None
+        url = existing["rss_url"]
+    else:
+        subs = load_subscriptions_json(subscriptions_json_path(config_path))
+        url = next((item["rss_url"] for item in subs if item["name"] == name), catalog_url)
+        if not url:
+            raise RuntimeError(f"未找到订阅 {name}，请先用 rss add 或 rss add-from-feeds 添加。")
+
+    log(f"🌐 读取 RSS: {name}")
+    title, episodes = parse_rss_feed(fetch_text(url))
+    selected = filter_feed_episodes(episodes, limit=limit, days=days)
+    # Resolve the feed before creating a subscription. Roll back if writing JSON fails.
+    with conn:
+        subscription = existing or add_subscription(conn, name, url)
+        added, updated = sync_subscription(conn, subscription, selected)
+        upsert_subscription_json(config_path, name, url, last_synced=utc_now_iso())
+    return title, added, updated
+
+
 def rss_sync(args: argparse.Namespace, config: dict, config_path: Path | None = None) -> int:
     root = library_root(config, args.library_dir, config_path)
-    with open_library(root) as conn:
-        subscription = get_required_subscription(conn, args.name)
-        log(f"🌐 读取 RSS: {subscription['rss_url']}")
-        podcast_title, episodes = parse_rss_feed(fetch_text(subscription["rss_url"]))
-        selected = filter_feed_episodes(episodes, limit=args.limit, days=args.days)
-        new_count, updated_count = sync_subscription(conn, subscription, selected)
-    upsert_subscription_json(config_path, args.name, subscription["rss_url"], last_synced=utc_now_iso())
+    with closing(open_library(root)) as conn:
+        result = sync_feed(conn, config_path, args.name, limit=args.limit, days=args.days)
+        assert result is not None  # Explicit sync always refreshes an existing feed.
+        podcast_title, new_count, updated_count = result
     print(f"已同步: {args.name}")
     if podcast_title:
         print(f"RSS 标题: {podcast_title}")
-    print(f"入库范围: {len(selected)} 期")
+    print(f"入库范围: {new_count + updated_count} 期")
     print(f"新增: {new_count} | 更新: {updated_count}")
     print(f"库目录: {root.resolve()}")
     return 0
 
 def rss_list(args: argparse.Namespace, config: dict, config_path: Path | None = None) -> int:
     root = library_root(config, args.library_dir, config_path)
-    with open_library(root) as conn:
+    with closing(open_library(root)) as conn:
         subscription = get_required_subscription(conn, args.name)
         rows = list_episodes(conn, subscription["id"], days=args.days, limit=args.limit)
     print(f"{args.name}: {len(rows)} 期")
@@ -2179,7 +2228,7 @@ def rss_list(args: argparse.Namespace, config: dict, config_path: Path | None = 
 def rss_subs(args: argparse.Namespace, config: dict, config_path: Path | None = None) -> int:
     """列出所有已订阅的播客（从 subscriptions.json 读取，同时补充 SQLite 里的信息）。"""
     root = library_root(config, args.library_dir, config_path)
-    json_subs = load_subscriptions_json(subscriptions_json_path(None))
+    json_subs = load_subscriptions_json(subscriptions_json_path(config_path))
 
     # 从 SQLite 补充 episode 统计
     db_stats: dict[str, dict] = {}
@@ -2188,16 +2237,14 @@ def rss_subs(args: argparse.Namespace, config: dict, config_path: Path | None = 
         conn = sqlite3.connect(lib_path)
         conn.row_factory = sqlite3.Row
         try:
-            rows = conn.execute("SELECT * FROM subscriptions ORDER BY name").fetchall()
+            rows = conn.execute("""
+                SELECT s.name, s.rss_url, COUNT(e.id) AS total,
+                       COUNT(CASE WHEN e.status = 'indexed' AND e.transcript_text != '' THEN 1 END) AS transcribed
+                FROM subscriptions s LEFT JOIN episodes e ON e.subscription_id = s.id
+                GROUP BY s.id ORDER BY s.name
+            """).fetchall()
             for row in rows:
-                total = conn.execute(
-                    "SELECT COUNT(*) FROM episodes WHERE subscription_id = ?", (row["id"],)
-                ).fetchone()[0]
-                transcribed = conn.execute(
-                    "SELECT COUNT(*) FROM episodes WHERE subscription_id = ? AND status = 'indexed' AND transcript_text != ''",
-                    (row["id"],),
-                ).fetchone()[0]
-                db_stats[row["name"]] = {"total": total, "transcribed": transcribed, "rss_url": row["rss_url"]}
+                db_stats[row["name"]] = dict(row)
         finally:
             conn.close()
 
@@ -2209,6 +2256,7 @@ def rss_subs(args: argparse.Namespace, config: dict, config_path: Path | None = 
         seen_names.add(name)
         entry = {**sub}
         if name in db_stats:
+            entry["rss_url"] = db_stats[name]["rss_url"]
             entry["episodes_total"] = db_stats[name]["total"]
             entry["episodes_transcribed"] = db_stats[name]["transcribed"]
         all_subs.append(entry)
@@ -2287,16 +2335,16 @@ def rss_browse_feeds(args: argparse.Namespace, config: dict, config_path: Path |
 
     # 检查哪些已订阅
     root = library_root(config, args.library_dir, config_path)
-    subscribed_names: set[str] = set()
+    subscribed_names = {s["name"] for s in load_subscriptions_json(subscriptions_json_path(config_path))}
     if root.exists():
-        with open_library(root) as conn:
+        with closing(open_library(root)) as conn:
             rows = conn.execute("SELECT name FROM subscriptions").fetchall()
-            subscribed_names = {r["name"] for r in rows}
+            subscribed_names.update(r["name"] for r in rows)
 
     # 按分类分组
     categories: dict[str, list[dict]] = {}
     for entry in all_entries:
-        cat = entry.get("_category", "uncategorized")
+        cat = Path(entry["_source_file"]).stem
         categories.setdefault(cat, []).append(entry)
 
     total = len(all_entries)
@@ -2307,8 +2355,7 @@ def rss_browse_feeds(args: argparse.Namespace, config: dict, config_path: Path |
         print(f"\n--- {cat} ({len(entries)}) ---")
         for e in entries:
             name = e["name"]
-            # 模糊匹配: feeds 里的名字可能跟 subscriptions 里的略有不同
-            is_subbed = any(name in sn or sn in name for sn in subscribed_names)
+            is_subbed = name in subscribed_names
             if is_subbed:
                 sub_count += 1
                 status = "[已订阅]"
@@ -2337,14 +2384,12 @@ def rss_add_from_feeds(args: argparse.Namespace, config: dict, config_path: Path
         print(f"feeds 目录中没有播客: {feeds_dir}")
         return 1
 
-    target = args.name
+    target = args.name.strip().casefold()
 
     # 模糊匹配: 支持部分名字匹配
-    matches = [e for e in all_entries if target in e["name"] or e["name"] in target]
-    if not matches:
-        # 再试试不分大小写的匹配
-        target_lower = target.lower()
-        matches = [e for e in all_entries if target_lower in e["name"].lower()]
+    matches = [e for e in all_entries if target == e["name"].casefold()]
+    if not matches and target:
+        matches = [e for e in all_entries if target in e["name"].casefold()]
     if not matches:
         print(f"未找到匹配的播客: {target}")
         print("可用播客:")
@@ -2362,40 +2407,15 @@ def rss_add_from_feeds(args: argparse.Namespace, config: dict, config_path: Path
 
     entry = matches[0]
     name = entry["name"]
-    rss_url = entry["rss_url"]
-    category = entry.get("_category", "")
-
-    # 检查是否已订阅
     root = library_root(config, args.library_dir, config_path)
-    with open_library(root) as conn:
-        existing = get_subscription(conn, name)
-        if existing:
-            ep_count = conn.execute(
-                "SELECT COUNT(*) FROM episodes WHERE subscription_id = ?", (existing["id"],)
-            ).fetchone()[0]
-            if ep_count > 0:
-                print(f"已订阅: {name} ({ep_count} 期)")
-                return 0
-            # 有订阅但无数据,重试同步
-            subscription = existing
-            print(f"重试同步: {name}")
-        else:
-            # 添加新订阅
-            add_subscription(conn, name, rss_url)
-            subscription = get_required_subscription(conn, name)
-            print(f"已添加: {name}")
-
-        # 同步
-        limit = args.limit if args.limit else 50
-        print(f"同步中...")
-        podcast_title, episodes = parse_rss_feed(fetch_text(rss_url))
-        selected = filter_feed_episodes(episodes, limit=limit, days=None)
-        new_count, updated_count = sync_subscription(conn, subscription, selected)
-        upsert_subscription_json(config_path, name, rss_url, last_synced=utc_now_iso())
-
-    if category:
-        print(f"分类: {category}")
-    print(f"入库: {new_count} 期")
+    with closing(open_library(root)) as conn:
+        result = sync_feed(conn, config_path, name, limit=args.limit, catalog_url=entry["rss_url"])
+    if result is None:
+        print(f"已订阅: {name}，可用 rss sync 刷新。")
+        return 0
+    print(f"已同步: {name}")
+    print(f"分类: {Path(entry['_source_file']).stem}")
+    print(f"入库: {result[1]} 期")
     print(f"库目录: {root.resolve()}")
     return 0
 
@@ -2428,9 +2448,12 @@ def rss_sync_feeds(args: argparse.Namespace, config: dict, config_path: Path | N
         return 1
 
     if category_filter:
-        filtered = [e for e in all_entries if e.get("_category", "").lower() == category_filter.lower()]
+        filtered = [
+            e for e in all_entries
+            if category_filter.casefold() in {Path(e["_source_file"]).stem.casefold(), e["_category"].casefold()}
+        ]
         if not filtered:
-            cats = sorted(set(e.get("_category", "?") for e in all_entries))
+            cats = sorted({Path(e["_source_file"]).stem for e in all_entries})
             print(f"分类 '{category_filter}' 没有匹配的播客")
             print(f"可用分类: {', '.join(cats)}")
             return 1
@@ -2440,51 +2463,24 @@ def rss_sync_feeds(args: argparse.Namespace, config: dict, config_path: Path | N
         print(f"全部导入,共 {len(all_entries)} 个播客\n")
 
     root = library_root(config, args.library_dir, config_path)
-    added = 0
-    skipped = 0
-    failed = 0
-
-    with open_library(root) as conn:
+    synced = skipped = failed = 0
+    with closing(open_library(root)) as conn:
         for entry in all_entries:
             name = entry["name"]
-            rss_url = entry["rss_url"]
-            source = entry.get("_source_file", "?")
-
-            # 检查是否已存在且有数据
-            existing = get_subscription(conn, name)
             try:
-                if existing:
-                    ep_count = conn.execute(
-                        "SELECT COUNT(*) FROM episodes WHERE subscription_id = ?", (existing["id"],)
-                    ).fetchone()[0]
-                    if ep_count > 0:
-                        skipped += 1
-                        continue
-                    # 已添加但无数据,重试同步
-                    subscription = existing
-                    print(f"  ~ 重试同步: {name}")
-                else:
-                    # 添加新订阅
-                    add_subscription(conn, name, rss_url)
-                    subscription = get_required_subscription(conn, name)
-                    print(f"  + 已添加: {name}")
-                    added += 1
-
-                # 同步最近 N 期
-                limit = args.limit if args.limit else 50
-                print(f"    同步中...")
-                podcast_title, episodes = parse_rss_feed(fetch_text(rss_url))
-                selected = filter_feed_episodes(episodes, limit=limit, days=None)
-                new_count, updated_count = sync_subscription(conn, subscription, selected)
-                upsert_subscription_json(config_path, name, rss_url, last_synced=utc_now_iso())
-                print(f"    -> {new_count} 期入库")
+                result = sync_feed(conn, config_path, name, limit=args.limit, catalog_url=entry["rss_url"])
+                if result is None:
+                    skipped += 1
+                    continue
+                synced += 1
+                print(f"  已同步: {name} ({result[1]} 期)")
             except Exception as e:
-                print(f"  x 失败: {name} ({e})")
+                print(f"  失败: {name} ({e})")
                 failed += 1
 
-    print(f"\n汇总: 新增 {added} 个, 跳过 {skipped} 个(已存在), 失败 {failed} 个")
+    print(f"\n汇总: 同步 {synced} 个, 跳过 {skipped} 个(已存在), 失败 {failed} 个")
     print(f"库目录: {root.resolve()}")
-    return 0
+    return 1 if failed else 0
 
 def rss_transcribe(args: argparse.Namespace, config: dict, config_path: Path | None) -> int:
     root = library_root(config, args.library_dir, config_path)
@@ -2498,14 +2494,25 @@ def rss_transcribe(args: argparse.Namespace, config: dict, config_path: Path | N
     if not args.skip_preflight:
         run_preflight(settings, config_path, None, args.summary)
 
-    with open_library(root) as conn:
+    with closing(open_library(root)) as conn:
         subscription = get_required_subscription(conn, args.name)
         episode = find_episode_by_selector(conn, subscription["id"], args.selector)
         if not episode:
             raise RuntimeError(f"未找到单集: {args.selector}")
-        if episode["status"] == "indexed" and episode["transcript_path"] and not args.force:
-            print(f"已转录: [{episode_label(episode)}] {episode['title']}")
-            print(episode["transcript_path"])
+        if (episode["status"] == "indexed" and episode["transcript_path"]
+                and episode["transcript_text"].strip() and not args.force):
+            cached = Path(episode["transcript_path"])
+            paths = [cached]
+            if cached.stem.endswith("_上集") and cached.is_file():
+                # A regular episode title can also end in "_上集".
+                with cached.open(encoding="utf-8") as f:
+                    if "- **片段**:" in f.read(2048):
+                        paths.append(cached.with_name(cached.stem.removesuffix("_上集") + "_下集" + cached.suffix))
+            if not all(p.is_file() for p in paths):
+                raise RuntimeError("数据库中有全文记录，但找不到对应稿件。请检查文件路径，或用 --force 重新转录。")
+            print(f"已转录: [#{episode['id']}] {episode['title']}")
+            for path in paths:
+                print(path)
             return 0
         if not episode["audio_url"]:
             raise RuntimeError(f"这期 RSS 没有 audio enclosure,无法转录: {episode['title']}")
@@ -2536,7 +2543,9 @@ def rss_transcribe(args: argparse.Namespace, config: dict, config_path: Path | N
 def rss_search(args: argparse.Namespace, config: dict, config_path: Path | None = None) -> int:
     root = library_root(config, args.library_dir, config_path)
     terms = query_terms(args.query)
-    with open_library(root) as conn:
+    if args.episodes < 1 or args.limit < 1:
+        raise ValueError("--episodes 和 --limit 必须大于 0")
+    with closing(open_library(root)) as conn:
         subscription = get_required_subscription(conn, args.name)
         rows = list_episodes(conn, subscription["id"], days=args.days, limit=args.episodes)
 
@@ -2548,14 +2557,9 @@ def rss_search(args: argparse.Namespace, config: dict, config_path: Path | None 
     for row in rows:
         meta_text = f"{row['title']}\n{row['description']}"
         transcript_text = row["transcript_text"] or ""
-        if transcript_text:
-            haystack = f"{meta_text}\n{transcript_text}"
-            hits = matched_terms(haystack, terms)
-            if hits:
-                snippets = search_snippets(transcript_text, terms)
-                if not snippets and matched_terms(meta_text, terms):
-                    snippets = search_snippets(meta_text, terms)
-                full_hits.append((row, hits, snippets))
+        hits = matched_terms(transcript_text, terms)
+        if hits:
+            full_hits.append((row, hits, search_snippets(transcript_text, hits)))
         else:
             hits = matched_terms(meta_text, terms)
             if hits:
@@ -2570,10 +2574,10 @@ def rss_search(args: argparse.Namespace, config: dict, config_path: Path | None 
     print("")
 
     if full_hits:
-        print(f"在已转录全文里找到 {min(len(full_hits), args.limit)} 期:")
+        print(f"在已转录全文里找到 {len(full_hits)} 期:")
         for row, hits, snippets in full_hits[:args.limit]:
             print("")
-            print(f"[{episode_label(row)}] {row['title']}")
+            print(f"[#{row['id']}] {row['title']}")
             print(f"发布时间: {format_date(row['published_at'])}")
             print(f"命中: {', '.join(hits)}")
             if row["transcript_path"]:
@@ -2585,14 +2589,16 @@ def rss_search(args: argparse.Namespace, config: dict, config_path: Path | None 
 
     if meta_hits:
         remaining = max(0, args.limit - len(full_hits))
-        show_meta = meta_hits if remaining == 0 else meta_hits[:remaining]
         print("")
-        print(f"另外有 {len(meta_hits)} 期标题/简介可能相关,但还没转录:")
-        for row, hits, snippets in show_meta:
-            print(f"- [{episode_label(row)}] {format_date(row['published_at'])} {row['title']} (命中: {', '.join(hits)})")
+        print(f"仅标题/简介命中: {len(meta_hits)} 期")
+        for row, hits, snippets in meta_hits[:remaining]:
+            status = "已转录，正文未命中" if row["transcript_text"] else "未转录"
+            print(f"- [#{row['id']}] {format_date(row['published_at'])} {row['title']} ({status}，命中: {', '.join(hits)})")
             for snippet in snippets:
                 print(f"  简介: {snippet}")
 
+    if len(full_hits) + len(meta_hits) > args.limit:
+        print(f"仅显示前 {args.limit} 条，可增大 --limit 查看更多。")
     return 0
 
 def rss_main(argv: list[str]) -> int:
@@ -2654,7 +2660,7 @@ def rss_main(argv: list[str]) -> int:
     transcribe_parser.add_argument("--summary", nargs="?", const="brief", choices=SUMMARY_MODES,
                                    default=None, help="兼容旧参数: 只表示期望总结风格,摘要由本地 Agent 基于全文生成")
 
-    search_parser = subparsers.add_parser("search", help="搜索已转录全文,并提示未转录的标题/简介命中")
+    search_parser = subparsers.add_parser("search", help="分别列出正文命中与仅标题/简介命中")
     search_parser.add_argument("name", help="订阅名称")
     search_parser.add_argument("query", help="搜索词,多个词用空格分隔")
     search_parser.add_argument("--days", type=int, default=None, help="只搜索最近 N 天")
@@ -2662,24 +2668,24 @@ def rss_main(argv: list[str]) -> int:
     search_parser.add_argument("--limit", type=int, default=20, help="最多展示多少条命中,默认 20")
 
     subs_parser = subparsers.add_parser("subs", help="列出所有已订阅的播客")
-    subs_parser.add_argument("--library-dir", default=None, help="播客库目录")
+    subs_parser.add_argument("--library-dir", default=argparse.SUPPRESS, help="播客库目录")
 
     sync_feeds_parser = subparsers.add_parser("sync-feeds", help="批量从 podcast-bridge-feeds 导入并同步(需 --all 或 --category)")
     sync_feeds_parser.add_argument("--feeds-dir", default=None, help="podcast-bridge-feeds 目录路径,默认 transcribe.py 同级的 podcast-bridge-feeds/")
     sync_feeds_parser.add_argument("--limit", type=int, default=50, help="每个播客同步多少期,默认 50")
     sync_feeds_parser.add_argument("--all", action="store_true", help="导入全部播客")
     sync_feeds_parser.add_argument("--category", default=None, help="只导入指定分类,如 AI, tech-business")
-    sync_feeds_parser.add_argument("--library-dir", default=None, help="播客库目录")
+    sync_feeds_parser.add_argument("--library-dir", default=argparse.SUPPRESS, help="播客库目录")
 
     browse_feeds_parser = subparsers.add_parser("browse-feeds", help="浏览 feeds 目录下所有可选播客")
     browse_feeds_parser.add_argument("--feeds-dir", default=None, help="podcast-bridge-feeds 目录路径")
-    browse_feeds_parser.add_argument("--library-dir", default=None, help="播客库目录")
+    browse_feeds_parser.add_argument("--library-dir", default=argparse.SUPPRESS, help="播客库目录")
 
     add_from_feeds_parser = subparsers.add_parser("add-from-feeds", help="从 feeds 中选择一个播客订阅")
     add_from_feeds_parser.add_argument("name", help="播客名(支持模糊匹配)")
     add_from_feeds_parser.add_argument("--feeds-dir", default=None, help="podcast-bridge-feeds 目录路径")
     add_from_feeds_parser.add_argument("--limit", type=int, default=50, help="同步多少期,默认 50")
-    add_from_feeds_parser.add_argument("--library-dir", default=None, help="播客库目录")
+    add_from_feeds_parser.add_argument("--library-dir", default=argparse.SUPPRESS, help="播客库目录")
 
     args = parser.parse_args(argv)
     try:
@@ -2723,7 +2729,7 @@ def main() -> int:
     )
     parser.add_argument("url", nargs="?", help="小宇宙 episode 链接")
     parser.add_argument("--init", action="store_true",
-                        help="交互式生成 config.json 后退出")
+                        help="按默认值生成 config.json 后退出")
     parser.add_argument("--force", action="store_true",
                         help="配合 --init 覆盖已存在的配置文件")
     parser.add_argument("--preflight-only", action="store_true",
@@ -2825,4 +2831,8 @@ def main() -> int:
         return 1
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
     sys.exit(main())
