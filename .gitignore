@@ -1,5 +1,8 @@
 # --- podcast-bridge: personal data & secrets (NEVER commit) ---
-
+config.json
+subscriptions.json
+podcast_library/
+.env
 
 # --- Python ---
 __pycache__/
