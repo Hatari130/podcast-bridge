@@ -9,11 +9,11 @@ resolve_feeds.py — 用 Apple/iTunes 公开接口解析、补全、升级、校
     更稳定、不依赖第三方代理。
   - 定期校验所有 rss_url 是否还活着。
 
-依赖: 仅标准库。需要能访问 itunes.apple.com（中国大陆直连通常可用）。
+依赖: 仅标准库。搜索和解析需要能访问 itunes.apple.com，校验直接访问各个 RSS 源。
 
 用法:
   # 按名字搜索并追加到某个分类（中文节目建议 --country cn）
-  python resolve_feeds.py add "Latent Space" --category overseas-en --country us
+  python resolve_feeds.py add "Latent Space" --category ai --country us
   python resolve_feeds.py add "声动早咖啡" --category tech-business --country cn
 
   # 把一个分类里所有 RSSHub 代理源升级为官方源（按 name 在 Apple 上匹配）
@@ -36,8 +36,11 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
+
+from import_feeds import load_json_array as load_array, write_json_array as write_array
 
 ITUNES_SEARCH = "https://itunes.apple.com/search"
 ITUNES_LOOKUP = "https://itunes.apple.com/lookup"
@@ -63,32 +66,24 @@ def itunes_search(term: str, country: str, limit: int = 5) -> list[dict]:
     return data.get("results", [])
 
 
-def best_match(term: str, results: list[dict]) -> dict | None:
-    if not results:
-        return None
-    t = term.strip().lower()
+def best_match(term: str, results: list[dict], *, exact_only: bool = False) -> dict | None:
+    """只采用唯一的同名节目，也允许省略冒号等分隔符后的副标题。"""
+    t = term.strip().casefold()
+    exact = {}
+    short = {}
     for r in results:
-        name = (r.get("collectionName") or r.get("trackName") or "").strip().lower()
+        name = (r.get("collectionName") or r.get("trackName") or "").strip().casefold()
+        url = (r.get("feedUrl") or "").strip()
+        if not t or not url.lower().startswith(("http://", "https://")):
+            continue
         if name == t:
-            return r
-    # 没有完全相等就返回第一个（iTunes 按相关性排序）
-    return results[0]
-
-
-def load_array(path: Path) -> list[dict]:
-    if not path.exists():
-        sys.exit(f"❌ 文件不存在: {path}")
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        sys.exit(f"❌ JSON 解析失败: {path} ({e})")
-    if not isinstance(data, list):
-        sys.exit(f"❌ 顶层必须是数组: {path}")
-    return data
-
-
-def write_array(path: Path, data: list[dict]) -> None:
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            exact[url] = r
+        elif not exact_only and name.startswith(t) and name[len(t):].lstrip().startswith(
+            (":", "：", "|", "｜", "(", "（", "- ")
+        ):
+            short[url] = r
+    matches = exact or short
+    return next(iter(matches.values())) if len(matches) == 1 else None
 
 
 def feeds_dir() -> Path:
@@ -114,15 +109,14 @@ def cmd_search(args) -> int:
         print("没有匹配结果。试试换关键词或 --country。")
         return 1
     for i, r in enumerate(results, 1):
-        print(f"[{i}] {r.get('collectionName')}  —  {r.get('artistName')}")
+        print(f"[{i}] {r.get('collectionName') or r.get('trackName')}  —  {r.get('artistName')}")
         print(f"     feedUrl : {r.get('feedUrl')}")
         print(f"     genre   : {r.get('primaryGenreName')}  | tracks: {r.get('trackCount')}")
     return 0
 
 
 # bootstrap 内置清单：分领域的高质量中英文节目（名字, 区号）。
-# 跑 `python resolve_feeds.py bootstrap` 会通过 iTunes 把这些节目的官方 RSS 拉全，
-# 写进对应分类文件（已存在的按 name/url 跳过）。英文用 us，中文用 cn。
+# bootstrap 按名字在 iTunes 中查询，找不到唯一匹配时跳过。英文用 us，中文用 cn。
 BOOTSTRAP: dict[str, list[tuple[str, str]]] = {
     "ai": [
         # 旗舰长访谈（常请前沿实验室研究者：Karpathy / Ilya / Dario / Amanda Askell 等）
@@ -214,17 +208,16 @@ def _add_show(name: str, country: str, path: Path, *, dry_run: bool = False) -> 
         return "notfound"
     match = best_match(name, results)
     if not match or not match.get("feedUrl"):
-        print(f"  ✗ 没找到官方 RSS: {name}")
+        print(f"  ✗ 未找到唯一匹配的 RSS: {name}，可用 search 核对全名")
         return "notfound"
     feed = match["feedUrl"].strip()
     arr = load_array(path) if path.exists() else []
-    nm = (match.get("collectionName") or name).strip().lower()
-    if any((e.get("rss_url") or "").strip().lower() == feed.lower()
-           or (e.get("name") or "").strip().lower() == nm for e in arr):
-        print(f"  · 已存在跳过: {match.get('collectionName')}")
+    title = (match.get("collectionName") or match.get("trackName") or name).strip()
+    if any(e["rss_url"].strip() == feed or e["name"].strip().casefold() == title.casefold() for e in arr):
+        print(f"  · 已存在跳过: {title}")
         return "exists"
     entry = {
-        "name": match.get("collectionName") or name,
+        "name": title,
         "rss_url": feed,
         "added_at": now_iso(),
         "category": path.stem,
@@ -248,8 +241,8 @@ def cmd_bootstrap(args) -> int:
     for cat in cats:
         shows = BOOTSTRAP.get(cat[:-5] if cat.endswith(".json") else cat)
         if not shows:
-            print(f"⚠️ bootstrap 里没有分类 {cat}，跳过")
-            continue
+            print(f"bootstrap 里没有分类 {cat}")
+            return 1
         path = category_path(cat)
         print(f"\n[{path.name}]")
         for name, country in shows:
@@ -262,12 +255,13 @@ def cmd_bootstrap(args) -> int:
     print(f"\n完成: 新增 {added}，已存在 {exists}，未找到 {missing}{suffix}。")
     if not args.dry_run and added:
         print("接着把它们并进 podcast-bridge: python import_feeds.py --all")
-    return 0
+    return int(missing > 0)
 
 
 def cmd_upgrade(args) -> int:
     files = iter_json_files(args.path)
     total_up = 0
+    failed = 0
     for path in files:
         arr = load_array(path)
         changed = False
@@ -275,20 +269,21 @@ def cmd_upgrade(args) -> int:
             # 只升级代理源 / 明确想替换的源
             if e.get("source") not in {"xiaoyuzhou-rsshub", "ximalaya", "typlog"}:
                 continue
-            name = (e.get("name") or "").strip()
-            if not name:
-                continue
+            name = e["name"].strip()
             try:
                 results = itunes_search(name, args.country, limit=5)
             except Exception as ex:
                 print(f"  ! 查询失败 {name}: {ex}")
+                failed += 1
                 continue
-            match = best_match(name, results)
-            new_feed = (match or {}).get("feedUrl")
-            if new_feed and new_feed.strip().lower() != (e.get("rss_url") or "").strip().lower():
+            match = best_match(name, results, exact_only=True)
+            if not match:
+                print(f"  ! 没有唯一同名节目，保留原地址: {name}")
+                failed += 1
+            elif (new_feed := match["feedUrl"].strip()) != e["rss_url"].strip():
                 print(f"  ↑ {name}\n      旧: {e.get('rss_url')}\n      新: {new_feed}")
                 if not args.dry_run:
-                    e["rss_url"] = new_feed.strip()
+                    e["rss_url"] = new_feed
                     e["source"] = "itunes"
                     e["updated_at"] = now_iso()
                 changed = True
@@ -299,7 +294,7 @@ def cmd_upgrade(args) -> int:
             print(f"  ✅ 已更新 {path.name}")
     suffix = "（--dry-run，未写入）" if args.dry_run else ""
     print(f"\n共可升级 {total_up} 个源{suffix}。")
-    return 0
+    return int(failed > 0)
 
 
 def cmd_validate(args) -> int:
@@ -309,9 +304,7 @@ def cmd_validate(args) -> int:
     for path in files:
         arr = load_array(path)
         for e in arr:
-            url = (e.get("rss_url") or "").strip()
-            if not url:
-                continue
+            url = e["rss_url"].strip()
             checked += 1
             ok, info = check_feed(url)
             mark = "✓" if ok else "✗"
@@ -320,19 +313,24 @@ def cmd_validate(args) -> int:
                 dead.append((path.name, e.get("name", ""), url))
     print(f"\n检查 {checked} 个，疑似失效 {len(dead)} 个。")
     if dead:
-        print("失效列表（可用 add 重新解析，或手动更新）:")
+        print("疑似失效列表（可用 search 核对地址后手动更新）:")
         for fname, name, url in dead:
             print(f"  - [{fname}] {name}: {url}")
-    return 0
+    if not checked:
+        print("没有可检查的 RSS 地址。")
+    return int(bool(dead) or not checked)
 
 
 def check_feed(url: str) -> tuple[bool, str]:
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=25) as resp:
             status = getattr(resp, "status", 200)
-            head = resp.read(2048).decode("utf-8", errors="ignore").lower()
-            if 200 <= status < 300 and ("<rss" in head or "<feed" in head or "<?xml" in head):
+            # 流式读取根元素，避免把带有 XML 声明的错误页当作播客。
+            parser = ET.XMLPullParser(events=("start",))
+            parser.feed(resp.read(8192))
+            root = next((el.tag.rsplit("}", 1)[-1] for _, el in parser.read_events()), None)
+            if 200 <= status < 300 and root in {"rss", "feed", "RDF"}:
                 return True, f"HTTP {status}"
             return False, f"HTTP {status}，内容不像 RSS"
     except Exception as ex:
@@ -365,14 +363,20 @@ def main() -> int:
     v.add_argument("path", type=Path, help="某个 .json 或 feeds/ 目录")
     v.set_defaults(func=cmd_validate)
 
-    b = sub.add_parser("bootstrap", help="一键拉全内置的高质量中英文清单（官方源）")
+    b = sub.add_parser("bootstrap", help="通过 iTunes 补充内置候选清单中可匹配的节目")
     b.add_argument("--only", metavar="CATEGORY", help="只处理某个分类，如 ai / health")
     b.add_argument("--dry-run", action="store_true")
     b.set_defaults(func=cmd_bootstrap)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except (OSError, ValueError) as exc:
+        print(f"操作失败: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())

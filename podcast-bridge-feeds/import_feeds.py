@@ -2,9 +2,8 @@
 """
 import_feeds.py — 把本订阅库的分类文件合并进 podcast-bridge 的 subscriptions.json
 
-podcast-bridge 的 RSS 库只认一个 subscriptions.json（数组，每项 {name, rss_url, ...}）。
-这个脚本把 feeds/ 下选中的分类（或全部）按 rss_url + name 去重后合并进去，
-不会覆盖你已有的订阅，只追加新的，并补上 added_at 时间戳。
+把 feeds/ 下的分类按 RSS 地址或节目名去重，追加到 subscriptions.json。
+已有订阅不会被覆盖。本命令不下载单集，导入后可用 rss sync 同步元数据。
 
 用法:
     # 预览将要导入哪些（不写文件）
@@ -20,13 +19,14 @@ podcast-bridge 的 RSS 库只认一个 subscriptions.json（数组，每项 {nam
     python import_feeds.py --all --target ../subscriptions.json
 
 分类名就是 feeds/ 下的文件名去掉 .json：
-    ai  tech-business  humanities-society  culture-art  health  overseas-en
+    ai  tech-business  humanities-society  culture-art  health
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,16 +40,34 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
-def load_json_array(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
+def load_json_array(path: Path, *, missing_ok: bool = False) -> list[dict]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as e:
-        sys.exit(f"❌ JSON 解析失败: {path} ({e})")
-    if not isinstance(data, list):
-        sys.exit(f"❌ 顶层必须是数组: {path}")
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        if missing_ok and isinstance(e, FileNotFoundError):
+            return []
+        sys.exit(f"无法读取 JSON: {path} ({e})")
+    if not isinstance(data, list) or any(not isinstance(e, dict) for e in data):
+        sys.exit(f"需要 JSON 对象数组: {path}")
+    for index, entry in enumerate(data, 1):
+        for field in ("name", "rss_url"):
+            if not isinstance(entry.get(field), str) or not entry[field].strip():
+                sys.exit(f"{path} 第 {index} 项的 {field} 需要非空字符串")
     return data
+
+
+def write_json_array(path: Path, data: list[dict]) -> None:
+    """先在同一目录完整写出，避免中途失败时截断已有订阅。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = Path(f.name)
+    try:
+        with f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def available_categories() -> list[str]:
@@ -64,16 +82,14 @@ def collect_entries(categories: list[str]) -> list[dict]:
         path = FEEDS_DIR / f"{cat}.json"
         if not path.exists():
             sys.exit(f"❌ 找不到分类文件: {path}\n可用分类: {', '.join(available_categories())}")
-        for item in load_json_array(path):
-            if item.get("rss_url") and item.get("name"):
-                entries.append(item)
+        entries.extend(load_json_array(path))
     return entries
 
 
 def normalize(entry: dict) -> dict:
     out = {k: entry[k] for k in KEEP_FIELDS if k in entry and entry[k] is not None}
-    out.setdefault("name", entry.get("name", "").strip())
-    out.setdefault("rss_url", entry.get("rss_url", "").strip())
+    out["name"] = entry["name"].strip()
+    out["rss_url"] = entry["rss_url"].strip()
     out.setdefault("added_at", now_iso())
     return out
 
@@ -93,27 +109,29 @@ def main() -> int:
         sys.exit(f"❌ feeds/ 下没有分类文件。可用分类: {', '.join(available_categories())}")
 
     new_entries = collect_entries(cats)
-    existing = load_json_array(args.target)
+    existing = load_json_array(args.target, missing_ok=True)
 
-    # 去重键：rss_url 优先，其次 name（都转小写去空白）
+    # URL 的路径和查询参数可能区分大小写。
     def key_url(e: dict) -> str:
-        return (e.get("rss_url") or "").strip().lower()
+        return e["rss_url"].strip()
 
     def key_name(e: dict) -> str:
-        return (e.get("name") or "").strip().lower()
+        return e["name"].strip().casefold()
 
-    seen_url = {key_url(e) for e in existing if key_url(e)}
-    seen_name = {key_name(e) for e in existing if key_name(e)}
+    seen_url = {key_url(e) for e in existing}
+    seen_name = {key_name(e): key_url(e) for e in existing}
 
     to_add: list[dict] = []
     skipped = 0
     for e in new_entries:
         if key_url(e) in seen_url or key_name(e) in seen_name:
+            if key_name(e) in seen_name and seen_name[key_name(e)] != key_url(e):
+                print(f"  ! 同名但 RSS 不同，保留现有地址: {e['name']}")
             skipped += 1
             continue
         to_add.append(normalize(e))
         seen_url.add(key_url(e))
-        seen_name.add(key_name(e))
+        seen_name[key_name(e)] = key_url(e)
 
     print(f"分类: {', '.join(cats)}")
     print(f"候选 {len(new_entries)} 个，已存在跳过 {skipped} 个，新增 {len(to_add)} 个。")
@@ -128,16 +146,20 @@ def main() -> int:
         return 0
 
     merged = existing + to_add
-    args.target.parent.mkdir(parents=True, exist_ok=True)
-    args.target.write_text(
-        json.dumps(merged, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    try:
+        write_json_array(args.target, merged)
+    except OSError as exc:
+        print(f"无法写入 {args.target}: {exc}", file=sys.stderr)
+        return 1
     print(f"\n✅ 已写入 {args.target}（共 {len(merged)} 个订阅）。")
-    print("接下来可以让 podcast-bridge 同步，例如：")
-    for e in to_add[:3]:
-        print(f'  python transcribe.py rss sync "{e["name"]}" --limit 50')
+    if args.target.resolve() == DEFAULT_TARGET.resolve():
+        print("回到项目根目录后可以同步，例如：")
+        for e in to_add[:3]:
+            print(f'  python transcribe.py rss sync "{e["name"]}" --limit 50')
     return 0
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     raise SystemExit(main())
