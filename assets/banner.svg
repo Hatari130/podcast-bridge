@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1440" height="460" viewBox="0 0 1440 460" role="img" aria-labelledby="title desc">
+  <title id="title">Podcast Bridge</title>
+  <desc id="desc">暮色中的海湾。声音的波形连接一座悬索桥，落日倒映在海面上。</desc>
+  <defs>
+    <clipPath id="frame"><rect width="1440" height="460" rx="26"/></clipPath>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#252953"/><stop offset=".32" stop-color="#796093"/>
+      <stop offset=".62" stop-color="#f37a72"/><stop offset="1" stop-color="#ffd38e"/>
+    </linearGradient>
+    <linearGradient id="night">
+      <stop stop-color="#101833"/><stop offset=".28" stop-color="#141d3d"/>
+      <stop offset=".45" stop-color="#131d40" stop-opacity=".92"/>
+      <stop offset=".66" stop-color="#192245" stop-opacity=".08"/>
+      <stop offset=".85" stop-color="#192245" stop-opacity="0"/>
+      <stop offset="1" stop-color="#202950" stop-opacity=".24"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ffce7c"/><stop offset=".48" stop-color="#ff9370" stop-opacity=".66"/>
+      <stop offset="1" stop-color="#ff7a64" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#fff7bf"/><stop offset="1" stop-color="#ffbc68"/>
+    </linearGradient>
+    <linearGradient id="sea" x2="0" y2="1">
+      <stop stop-color="#72618b"/><stop offset=".45" stop-color="#384473"/><stop offset="1" stop-color="#192542"/>
+    </linearGradient>
+    <linearGradient id="tower" x2="0" y2="1">
+      <stop stop-color="#ff704d"/><stop offset=".55" stop-color="#bd414e"/><stop offset="1" stop-color="#532d54"/>
+    </linearGradient>
+    <linearGradient id="signal">
+      <stop stop-color="#ffb267"/><stop offset=".68" stop-color="#ff7662"/><stop offset="1" stop-color="#e44b51"/>
+    </linearGradient>
+    <path id="spark" d="M0 -7Q.7 -.7 6 0Q.7 .7 0 7Q-.7 .7 -6 0Q-.7 -.7 0 -7Z"/>
+    <path id="bird" d="M-11 0Q-3 0 0 5Q3 -2 11 -3Q4 0 0 8Q-4 2 -11 0" fill="#303052"/>
+    <g id="pylon">
+      <path d="M-24 256L-17 4L-10 0L-9 252H10L11 0L18 4L27 256Z" fill="#562449"/>
+      <path d="M-25 251L-17 2H-10L-14 251ZM9 251L10 2H17L22 251Z" fill="url(#tower)"/>
+      <path d="M-23 243L-16 2H-14L-20 243ZM10 243L11 2H13L13 243Z" fill="#ffb271"/>
+      <path d="M-14 14H14V24H-14ZM-15 49H15V59H-15ZM-16 90H16V101H-16ZM-17 137H17V148H-17Z" fill="#79294a"/>
+      <path d="M-15 13H15V19H-15ZM-16 48H16V54H-16ZM-17 89H17V95H-17ZM-18 136H18V142H-18Z" fill="#ee5d4d"/>
+      <path d="M-17 2V-5H-10V2ZM10 2V-5H17V2Z" fill="#ea644d"/>
+      <path d="M-14 -5V-10M14 -5V-10" stroke="#58274b" stroke-width="2"/>
+      <circle cx="-14" cy="-10" r="2" fill="#ffeb9a"/><circle cx="14" cy="-10" r="2" fill="#ffeb9a"/>
+      <path d="M-31 240H32V256H-31Z" fill="#32294f"/>
+      <path d="M-31 240H32V243H-31Z" fill="#c25756"/>
+    </g>
+    <pattern id="truss" width="24" height="12" patternUnits="userSpaceOnUse">
+      <path d="M0 12L12 0L24 12" fill="none" stroke="#652747" stroke-width="3"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0H1440V340H0Z"/>
+    <ellipse cx="1055" cy="235" rx="442" ry="298" fill="url(#glow)"/>
+    <g fill="#fff6d8">
+      <use xlink:href="#spark" x="665" y="85"/><use xlink:href="#spark" x="1190" y="59"/>
+      <path d="M526 49h2v2h-2zM605 153h3v3h-3zM823 46h2v2h-2zM876 85h2v2h-2zM947 39h3v3h-3zM998 72h2v2h-2zM1136 29h2v2h-2zM1323 56h2v2h-2zM1382 80h3v3h-3z"/>
+    </g>
+    <circle cx="1055" cy="235" r="119" fill="url(#sun)"/>
+    <g fill="#ffd99c" opacity=".52">
+      <path d="M695 163Q776 154 805 158Q843 149 917 158L857 160L928 164Z"/>
+      <path d="M1090 167Q1150 159 1202 160Q1233 149 1304 157L1397 158L1265 164Z"/>
+      <path d="M1298 177Q1383 171 1455 173L1460 177Z"/>
+      <path d="M874 202L949 198L1009 202Z"/>
+    </g>
+    <g fill="#ff9c74" opacity=".86">
+      <path d="M1060 224L1179 218L1271 224Z"/><path d="M845 243L974 238L1073 242Z"/>
+    </g>
+    <use xlink:href="#bird" transform="translate(908 118) rotate(-10)"/>
+    <use xlink:href="#bird" transform="translate(942 96) scale(.67)"/>
+    <use xlink:href="#bird" transform="translate(959 114) rotate(12) scale(.48)"/>
+    <path d="M455 278L721 218L772 235L804 234L868 267L930 276L956 293L1022 305L1082 300L1132 284L1174 280L1270 236L1326 233L1360 208L1440 190V340H455Z" fill="#8c557b"/>
+    <path d="M630 335L795 273L872 280L953 304L1023 316L1138 310L1240 274L1360 250L1440 213V340H630Z" fill="#594772"/>
+    <path d="M655 328L817 320L883 301L897 301L903 293L915 293L915 307L936 307L936 297L949 297V311H968V314H991V318H1094V324L1155 311L1172 303L1177 291H1183L1186 298H1203V285H1213V294L1300 276L1398 259L1440 239V340H655Z" fill="#393665"/>
+    <path d="M0 330H1440V460H0Z" fill="url(#sea)"/>
+    <path d="M913 330H1199L1109 354L1188 370L1082 382L1157 409L1013 460L949 433L1011 406L954 399L1011 373L949 354L1027 343Z" fill="#fa8876" opacity=".28"/>
+    <g fill="none" stroke-linecap="round">
+      <path d="M964 332H1154M996 336H1140M977 341H1096M1060 345H1135M1009 351H1099M1023 357H1075M1071 360H1109M988 365H1083M1026 372H1073M1033 379H1105M1002 393H1065M1030 405H1116M1000 418H1081M982 440H1043" stroke="#ffad78" stroke-width="3"/>
+      <path d="M1041 335H1124M1001 343H1060M1046 350H1074M1030 362H1068M1077 371H1089M1018 382H1050M1059 397H1080M1023 429H1054" stroke="#ffe29b" stroke-width="3"/>
+      <path d="M749 337H898M829 354H940M919 368H967M666 377H808M872 415H962M885 401H925M923 425H991M1125 378H1241M1129 391H1170M1172 351H1304M1256 373H1404M1180 430H1301M1108 447H1161M776 449H944" stroke="#bf90aa" stroke-width="2" opacity=".58"/>
+    </g>
+    <path d="M505 337Q626 236 694 262L759 292L832 318L864 336H505ZM1197 336L1256 296L1351 298L1440 252V338Z" fill="#232952"/>
+    <path d="M0 0H1440V460H0Z" fill="url(#night)"/>
+
+    <!-- The sound wave and the suspension bridge share a baseline. -->
+    <g fill="none">
+      <path d="M570 267Q717 241 827 82Q1060 393 1287 82Q1370 186 1488 240" stroke="#842d4d" stroke-width="4"/>
+      <path d="M570 267Q702 235 801 82Q1032 393 1261 82Q1353 210 1479 242" stroke="#ff804b" stroke-width="4.5"/>
+      <path d="M603 257V267M623 250V267M643 241V267M663 230V267M683 218V267M703 203V267M723 184V267M743 163V267M763 138V267M783 111V267
+        M822 108V267M842 132V267M862 153V267M882 172V267M902 188V267M922 202V267M942 214V267M962 223V267M982 230V267M1002 235V267M1022 237V267M1042 237V267M1062 235V267M1082 230V267M1102 223V267M1122 213V267M1142 201V267M1162 187V267M1182 171V267M1202 152V267M1222 130V267M1242 106V267
+        M1281 108V267M1301 132V267M1321 151V267M1341 169V267M1361 185V267M1381 199V267M1401 211V267M1421 221V267" stroke="#bb4247" stroke-width="2"/>
+    </g>
+    <use xlink:href="#pylon" x="814" y="82"/>
+    <use xlink:href="#pylon" x="1274" y="82"/>
+    <path d="M570 266H1440V280H570Z" fill="#bb4650"/>
+    <path d="M575 268H1440V278H575Z" fill="url(#truss)"/>
+    <path d="M570 266H1440" stroke="#ff9552" stroke-width="5"/>
+    <path d="M571 279H1440" stroke="#612646" stroke-width="5"/>
+    <path d="M594 263H1440" stroke="#ffdd95" stroke-width="3" stroke-dasharray="3 19"/>
+    <path d="M529 273L604 268L650 275L694 307L758 317L806 344L842 347L892 384L938 405L1014 460H0V401L335 342Z" fill="#151e40"/>
+    <path d="M0 391Q300 332 442 363T675 387L732 404L763 407L792 425L847 441L870 460H0Z" fill="#101833"/>
+    <path d="M1440 282L1399 299L1374 324L1324 339L1300 367L1235 399L1202 401L1154 431L1102 460H1440Z" fill="#151e40"/>
+    <g fill="none" stroke="#f78765" stroke-linecap="round" stroke-width="3">
+      <path d="M685 321h10m14 0h4m20 7h9m4 7h7m25 11h7m-12 12h4m-63-13h4m101 20h11m-4 12h3m500-24h13m11-8h7m14-12h10m25-10h7m-40 46h9m-69 13h5m-49 25h6"/>
+    </g>
+    <text x="73" y="193" fill="#fff6e5" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="124" letter-spacing="-6" textLength="440" lengthAdjust="spacingAndGlyphs">Podcast</text>
+    <text x="72" y="319" fill="#ffab73" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="139" letter-spacing="-6" textLength="366" lengthAdjust="spacingAndGlyphs">Bridge</text>
+    <path d="M470 266H478M489 254V278M501 239V293M513 249V283M525 228V304M537 243V289M549 254V278M561 260V272M570 266H580" stroke="url(#signal)" stroke-linecap="round" fill="none" stroke-width="7"/>
+  </g>
+</svg>

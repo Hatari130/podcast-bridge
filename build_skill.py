@@ -7,6 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent
 FILES = (
     "SKILL.md", "README.md", "LICENSE", "requirements.txt", "transcribe.py",
+    "assets/banner.svg", "assets/episode.svg", "assets/search.svg", "assets/notes.svg",
     "references/project-layout.md", "references/rss-workflows.md",
     "references/summarization.md", "references/transcription.md",
     "references/troubleshooting.md",
