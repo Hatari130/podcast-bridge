@@ -14,7 +14,7 @@ Do not batch-transcribe by default. Use this sequence: sync metadata, browse or 
 
 ```bash
 python transcribe.py rss browse-feeds
-python transcribe.py rss add-from-feeds "跳岛FM"
+python transcribe.py rss add-from-feeds "硅谷101" --limit 10
 python transcribe.py rss add-from-feeds "Huberman"
 python transcribe.py rss add "日谈公园" "https://anchor.fm/s/2389ed24/podcast/rss"
 python transcribe.py rss subs
@@ -44,7 +44,7 @@ When answering search questions, always state coverage:
 另外 3 期标题/简介可能相关，但还没转录: ...
 ```
 
-Never describe title/description hits as if they were found in the full transcript.
+Report title and description matches separately. An episode can have a transcript yet only match the title. Search defaults to the latest 50 episodes within the selection. Use `--episodes` to expand the scan and `--limit` to change the total number of displayed results.
 
 ## Transcribe A Selected RSS Episode
 
@@ -55,18 +55,19 @@ python transcribe.py rss transcribe "日谈公园" "#12" --chapters
 
 ## Feed Catalog Maintenance
 
-Use these when the user wants recommendations, first-time setup, source repair, or feed validation.
+For recommendations, browse the catalog without changing it. The following maintenance commands are optional. Importing writes the JSON list. Run `rss sync` from the project root for the episodes you need. Use `rss add` to replace an existing subscription URL.
 
 ```bash
 cd podcast-bridge-feeds
 
-python resolve_feeds.py bootstrap
+python resolve_feeds.py bootstrap --dry-run
 python resolve_feeds.py add "声动早咖啡" --category tech-business --country cn
 python resolve_feeds.py add "Latent Space" --category ai --country us
 python resolve_feeds.py upgrade feeds/ --country cn
 python resolve_feeds.py validate feeds/
 python import_feeds.py --category ai health
-python import_feeds.py --all
+python import_feeds.py --all --dry-run
+cd ..
 ```
 
 `bootstrap`, `add`, and `upgrade` need access to `itunes.apple.com`.
@@ -80,7 +81,7 @@ python transcribe.py rss sync-feeds --category AI --limit 20
 python transcribe.py rss sync-feeds --all --limit 20
 ```
 
-Run `python transcribe.py rss browse-feeds` first when the scope is unclear.
+Batch sync skips shows that already have episodes. Refresh them individually with `rss sync`. Run `python transcribe.py rss browse-feeds` first when the scope is unclear.
 
 ## Direct SQLite Queries
 

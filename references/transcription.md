@@ -16,7 +16,7 @@ Install missing `ffmpeg` with the platform package manager: Windows `winget inst
 
 ## Configuration
 
-Run the wizard only when configuration is missing or the user asks to initialize:
+The configuration file is optional. To write the built-in defaults once, run
 
 ```bash
 python transcribe.py --init
@@ -24,7 +24,7 @@ python transcribe.py --init
 
 Default transcription uses BcutASR and needs no API key.
 
-Configuration priority: command-line arguments, `config.json`, environment variables, built-in defaults.
+Command-line arguments override `config.json`, which overrides built-in defaults. The current directory is checked before the script directory. Use an explicit configuration path for a separate library.
 
 ## Preflight
 
@@ -32,7 +32,7 @@ Configuration priority: command-line arguments, `config.json`, environment varia
 python transcribe.py --preflight-only "<episode-url>"
 ```
 
-Preflight checks `ffmpeg`, `ffprobe`, ASR provider setup, and episode page parsing.
+Preflight checks `ffmpeg`, `ffprobe`, provider configuration and, when a URL is supplied, episode page parsing. It does not upload audio or test cloud availability.
 
 ## Direct Episode Transcription
 
@@ -48,7 +48,7 @@ Use plain transcription only when the user explicitly does not want chapters:
 python transcribe.py "<episode-url>"
 ```
 
-Switch ASR provider only when needed:
+Transcription sends audio to the selected cloud provider. A failed request stops processing. Use Jianying only if the user chooses it. It also sends a device identifier to the third-party signing service at `asrtools-update.bkfeng.top`.
 
 ```bash
 python transcribe.py "<episode-url>" --asr-provider jianying --chapters
@@ -56,7 +56,7 @@ python transcribe.py "<episode-url>" --asr-provider jianying --chapters
 
 ## RSS Episode Transcription
 
-After syncing and listing a podcast, transcribe the selected episode by index or id:
+Use the quoted database ID shown in the listing. A bare number matches the published episode number first, then the database ID.
 
 ```bash
 python transcribe.py rss transcribe "<podcast-name>" 541 --chapters
