@@ -98,8 +98,11 @@ class RssTests(unittest.TestCase):
                 (str(first),),
             )
             db.commit()
-        args = ("transcribe", "测试", "#1", "--skip-preflight")
-        with patch.object(app, "transcribe_episode") as transcribe:
+        args = ("transcribe", "测试", "#1", "--asr-provider", "local")
+        with (
+            patch.object(app, "transcribe_episode") as transcribe,
+            patch.object(app, "run_preflight", side_effect=AssertionError("cached transcript needs no ASR")),
+        ):
             self.assertIn(str(first), self.cli(*args))
             first.write_text("# 访谈（上集）\n- **片段**: 00:00 - 02:30:00", encoding="utf-8")
             self.assertIn("--force", self.cli(*args, status=1))
