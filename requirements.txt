@@ -1,5 +1,7 @@
-# podcast-bridge has ZERO third-party Python dependencies.
-# It runs on the Python standard library alone (urllib, sqlite3, xml.etree, ...).
+# RSS and cloud transcription run on the Python standard library.
+# Optional local transcription and --fallback-local require faster-whisper.
+#   python -m pip install "faster-whisper>=1.1,<2"
+#   python transcribe.py --prepare-local --whisper-model small
 #
 # Requirements:
 #   - Python 3.10+

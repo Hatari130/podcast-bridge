@@ -5,12 +5,7 @@
 用法:
     python transcribe.py <小宇宙链接> [选项]
 
-环境变量:
-    默认必剪 ASR 免费免配置。
-
-设计要点:
-- 纯标准库,无第三方依赖
-- 默认调用必剪 BcutASR 云端接口,免注册免 key
+默认使用必剪云端识别。选用本地识别或本地接替时需要 faster-whisper。
 """
 
 from __future__ import annotations
@@ -27,6 +22,7 @@ except ImportError:
     _JIEBA_AVAILABLE = False
 import hashlib
 import hmac
+import http.client
 import html as html_lib
 import json
 import os
@@ -36,6 +32,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,6 +43,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -57,12 +55,13 @@ BCUT_API_QUERY_RESULT = BCUT_API_BASE_URL + "/task/result"
 BCUT_MODEL_ID = "8"
 JIANYING_SIGN_URL = "https://asrtools-update.bkfeng.top/sign"
 JIANYING_API_BASE_URL = "https://lv-pc-api-sinfonlinec.ulikecam.com"
-ASR_PROVIDERS = ("bcut", "jianying")
+ASR_PROVIDERS = ("bcut", "jianying", "local")
 DEFAULT_ASR_PROVIDER = "bcut"
+DEFAULT_WHISPER_MODEL = "small"
 DEFAULT_SEGMENT_SECONDS = 30
 DEFAULT_FREE_ASR_CHUNK_MINUTES = 10
 DEFAULT_FREE_ASR_OVERLAP_SECONDS = 10
-DEFAULT_FREE_ASR_WORKERS = 3
+DEFAULT_FREE_ASR_WORKERS = 1
 DEFAULT_LONG_AUDIO_THRESHOLD_MINUTES = 240
 DEFAULT_LONG_AUDIO_PARTS = 2
 DEFAULT_LONG_AUDIO_PART_MINUTES = 90
@@ -72,6 +71,9 @@ SUMMARY_MODES = ("brief", "deep", "product", "investment", "obsidian")
 
 CONFIG_TEMPLATE = {
     "asr_provider": DEFAULT_ASR_PROVIDER,
+    "fallback_local": False,
+    "whisper_model": DEFAULT_WHISPER_MODEL,
+    "whisper_language": None,
     "segment_seconds": DEFAULT_SEGMENT_SECONDS,
     "free_asr_chunk_minutes": DEFAULT_FREE_ASR_CHUNK_MINUTES,
     "free_asr_overlap_seconds": DEFAULT_FREE_ASR_OVERLAP_SECONDS,
@@ -154,6 +156,9 @@ class Settings:
     output: str | None
     keep_audio: bool
     audio_bitrate: str
+    fallback_local: bool = False
+    whisper_model: str = DEFAULT_WHISPER_MODEL
+    whisper_language: str | None = None
 
 @dataclass(frozen=True)
 class Chapter:
@@ -269,24 +274,25 @@ def normalize_asr_provider(value: str | None) -> str:
         raise ValueError(f"asr_provider 必须是 {', '.join(ASR_PROVIDERS)} 之一: {value!r}")
     return provider
 
-def credential_errors(settings: Settings) -> list[str]:
-    """检查凭据是否齐全。免费 provider 无需凭据。"""
-    errors: list[str] = []
-    if settings.asr_provider in ("bcut", "jianying"):
-        return errors
-    # 付费 provider 检查 API key
-    env_map = {"openai": "OPENAI_API_KEY", "groq": "GROQ_API_KEY", "deepgram": "DEEPGRAM_API_KEY"}
-    env_var = env_map.get(settings.asr_provider)
-    if env_var and not os.getenv(env_var):
-        errors.append(f"ASR provider '{settings.asr_provider}' 需要设置环境变量 {env_var}")
-    return errors
-
-
 def build_settings(args: argparse.Namespace, config: dict) -> Settings:
-    """命令行参数优先,其次配置文件,最后环境变量或内置默认值。"""
+    """命令行参数优先，其次配置文件，最后内置默认值。"""
     asr_provider = normalize_asr_provider(
         getattr(args, "asr_provider", None) or config_get(config, "asr_provider", "asr", default=DEFAULT_ASR_PROVIDER)
     )
+    fallback_local = getattr(args, "fallback_local", None)
+    if fallback_local is None:
+        fallback_local = to_bool(config_get(config, "fallback_local", default=False), "fallback_local")
+    if getattr(args, "fallback_local", None) and asr_provider != "bcut":
+        raise ValueError("--fallback-local 仅适用于必剪 (bcut)")
+    model = getattr(args, "whisper_model", None) or config_get(config, "whisper_model", default=DEFAULT_WHISPER_MODEL)
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("whisper_model 应为模型名或模型目录")
+    language = getattr(args, "whisper_language", None) or config_get(config, "whisper_language")
+    if language is not None:
+        if not isinstance(language, str) or not re.fullmatch(r"[a-z]{2,3}|auto", language):
+            raise ValueError("whisper_language 应为 zh、en 等语言代码或 auto")
+        if language == "auto":
+            language = None
     segment_seconds = (
         args.segment_seconds
         if args.segment_seconds is not None
@@ -374,6 +380,9 @@ def build_settings(args: argparse.Namespace, config: dict) -> Settings:
 
     return Settings(
         asr_provider=asr_provider,
+        fallback_local=fallback_local and asr_provider == "bcut",
+        whisper_model=model.strip(),
+        whisper_language=language,
         segment_seconds=segment_seconds,
         free_asr_chunk_minutes=free_asr_chunk_minutes,
         free_asr_overlap_seconds=free_asr_overlap_seconds,
@@ -486,9 +495,17 @@ def run_preflight(
     if config_path:
         log(f"   ✓ config.json: {config_path.resolve()}")
     else:
-        log("   ✓ config.json: 未找到也可运行，默认免费 ASR 不需要额外配置")
+        log("   ✓ 未指定配置文件，使用命令行参数与内置默认值")
 
-    log(f"   云端识别: {settings.asr_provider}（自检不上传音频，不测试服务连通性）")
+    if settings.asr_provider != "local":
+        log(f"   云端识别: {settings.asr_provider}（自检不上传音频，不测试服务连通性）")
+    if settings.asr_provider == "local" or settings.fallback_local:
+        try:
+            whisper_model_class()
+            role = "本地接替" if settings.fallback_local else "本地识别"
+            log(f"   ✓ {role}: faster-whisper / {settings.whisper_model}（未加载模型，可用 --prepare-local 试跑并确认设备）")
+        except RuntimeError as exc:
+            errors.append(str(exc))
 
     for command in ("ffmpeg", "ffprobe"):
         err = check_command(command)
@@ -591,8 +608,147 @@ def slice_by_duration(
     return chunks
 
 # ============================================================
-# Step 3: 调云端 ASR API
+# Step 3: 语音识别
 # ============================================================
+
+def whisper_model_class():
+    """Keep RSS and cloud-only usage free of any additional Python packages."""
+    try:
+        from faster_whisper import WhisperModel
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            '本地转录需要 faster-whisper，请在当前环境执行 '
+            'python -m pip install "faster-whisper>=1.1,<2" '
+            f"（{exc}）"
+        ) from None
+    return WhisperModel
+
+
+def resolve_whisper_model(name: str) -> str:
+    path = Path(name).expanduser()
+
+    def missing_files(directory: Path) -> list[str]:
+        missing = [f for f in ("model.bin", "config.json", "tokenizer.json") if not (directory / f).is_file()]
+        if not any((directory / f).is_file() for f in ("vocabulary.txt", "vocabulary.json")):
+            missing.append("vocabulary.txt 或 vocabulary.json")
+        return missing
+
+    if not path.is_dir():
+        if "/" in name or "\\" in name or path.is_absolute():
+            raise RuntimeError(f"找不到本地模型目录: {path}")
+        try:
+            from faster_whisper.utils import download_model
+            try:
+                cached = Path(download_model(name, local_files_only=True))
+            except FileNotFoundError:
+                cached = None
+            # An interrupted download may leave a snapshot with only some files.
+            if cached is None or missing_files(cached):
+                log("模型尚未完整缓存，将从 Hugging Face 下载。")
+                cached = Path(download_model(name))
+            path = cached
+        except Exception as exc:
+            raise RuntimeError(
+                f"无法获取 Whisper 模型 {name}（{type(exc).__name__}）。请核对模型名和网络，"
+                "或用 --whisper-model 指定已下载的模型目录。"
+            ) from exc
+    # Even local_files_only can trigger a tokenizer fetch if tokenizer.json is absent.
+    missing = missing_files(path)
+    if missing:
+        raise RuntimeError(f"本地模型目录不完整: {path}，缺少 {', '.join(missing)}")
+    return str(path.resolve())
+
+
+def cuda_compute_type() -> str | None:
+    """Ask the same runtime that faster-whisper uses, without requiring PyTorch."""
+    try:
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            types = ctranslate2.get_supported_compute_types("cuda")
+            return "float16" if "float16" in types else "auto"
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError, MemoryError) as exc:
+        log(f"CUDA 检测失败（{type(exc).__name__}），改用 CPU。")
+    return None
+
+
+def whisper_segments(model, audio: str | None, language: str | None) -> list[tuple[float, float, str]]:
+    if audio is None:
+        # --prepare-local must exercise native libraries loaded only at first inference.
+        import numpy as np
+        silence = np.zeros(16000, dtype=np.float32)
+        segments, _ = model.transcribe(silence, language="en", beam_size=1, vad_filter=False)
+    else:
+        segments, _ = model.transcribe(audio, language=language, vad_filter=True)
+    # Inference is lazy. Publish a chunk only after the whole iterator succeeds.
+    return [(s.start, s.end, s.text.strip()) for s in segments if s.text.strip()]
+
+
+@lru_cache(maxsize=1)
+def _cuda_model(path: str, compute_type: str):
+    try:
+        return whisper_model_class()(path, device="cuda", compute_type=compute_type, local_files_only=True)
+    except ValueError as exc:
+        # Unsupported computation types can fail here. Invalid transcription options should propagate.
+        raise RuntimeError("CUDA 模型初始化失败") from exc
+
+
+def _cuda_segments(path: str, compute_type: str, audio: str | None, language: str | None):
+    return whisper_segments(_cuda_model(path, compute_type), audio, language)
+
+
+class LocalWhisper:
+    """One local model per episode. A native CUDA crash must not take down the CLI."""
+
+    def __init__(self, name: str):
+        self.model_cls = whisper_model_class()
+        self.path = resolve_whisper_model(name)
+        self.cuda_precision = cuda_compute_type()
+        self.worker = None
+        self.cpu = None
+        log(f"加载本地 Whisper 模型: {name}")
+        if not self.cuda_precision:
+            self._load_cpu()
+
+    @property
+    def device_label(self) -> str:
+        return "CPU / int8" if self.cpu is not None else f"CUDA / {self.cuda_precision}"
+
+    def _load_cpu(self) -> None:
+        try:
+            self.cpu = self.model_cls(self.path, device="cpu", compute_type="int8", local_files_only=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"无法加载本地 Whisper 模型（{type(exc).__name__}）。请核对已下载的模型目录，"
+                "使用 --prepare-local --whisper-model <模型名或路径> 检查。"
+            ) from exc
+        log(f"本地识别设备: {self.device_label}")
+
+    def close(self) -> None:
+        if self.worker is not None:
+            self.worker.shutdown()
+            self.worker = None
+
+    def transcribe(self, audio: str | None, language: str | None = None) -> list[tuple[float, float, str]]:
+        if self.cpu is None:
+            try:
+                if self.worker is None:
+                    import multiprocessing
+                    log(f"本地识别设备: {self.device_label}")
+                    # CUDA cannot safely reuse a forked context. Keep one spawned worker across chunks.
+                    self.worker = concurrent.futures.ProcessPoolExecutor(
+                        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+                    )
+                return self.worker.submit(_cuda_segments, self.path, self.cuda_precision, audio, language).result()
+            except (ImportError, RuntimeError, OSError, MemoryError) as exc:
+                self.close()
+                log(f"⚠️ 在 CUDA 上处理失败（{type(exc).__name__}），本次改用 CPU 重试。")
+            self._load_cpu()
+        return whisper_segments(self.cpu, audio, language)
+
+
+class AsrRequestError(RuntimeError):
+    """A cloud request failed. Exclude signed URLs and response payloads from logs."""
+
 
 def http_request(
     url: str,
@@ -607,15 +763,15 @@ def http_request(
         query = urllib.parse.urlencode(params)
         separator = "&" if "?" in url else "?"
         url = f"{url}{separator}{query}"
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     try:
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read(), resp.headers
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"HTTP {e.code} 请求失败: {url}\n{body[:500]}") from None
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"网络请求失败: {url}\n{e}") from None
+        e.close()
+        raise AsrRequestError(f"HTTP {e.code} 请求失败") from None
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise AsrRequestError(f"网络请求失败（{type(e).__name__}）") from None
 
 def http_json_request(
     url: str,
@@ -646,9 +802,9 @@ def http_json_request(
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
-        raise RuntimeError(f"接口返回不是 JSON: {text[:500]}") from None
+        raise AsrRequestError("接口未返回有效 JSON") from None
     if not isinstance(parsed, dict):
-        raise RuntimeError(f"接口返回 JSON 顶层不是 object: {text[:500]}")
+        raise AsrRequestError("接口返回 JSON 顶层不是 object")
     return parsed, response_headers
 
 def crc32_hex(data: bytes) -> str:
@@ -662,7 +818,7 @@ def slice_with_overlap(
     workdir: Path,
     audio_bitrate: str,
 ) -> list[Chunk]:
-    """为免费云 ASR 切长音频。短音频不切,长音频按重叠窗口切。"""
+    """为必剪或本地识别切长音频。短音频不切,长音频按重叠窗口切。"""
     if total_duration <= chunk_seconds:
         return [Chunk(path=src, offset=0.0, duration=total_duration)]
 
@@ -694,7 +850,7 @@ def slice_with_overlap(
         start += step_seconds
 
     log(
-        f"✂️  免费 ASR 长音频切分: {len(chunks)} 片, "
+        f"✂️  音频切分: {len(chunks)} 片, "
         f"每片 {chunk_seconds // 60} 分钟,重叠 {overlap_seconds} 秒"
     )
     return chunks
@@ -892,8 +1048,45 @@ def parse_bcut_segments(resp_data: dict) -> list[tuple[float, float, str]]:
         segments.append((start, end, text))
     return segments
 
-def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tuple[float, float, str]]:
+class BcutStopped(Exception):
+    """Another chunk has already reported the root cause."""
+
+
+def checked_bcut_url(value: object) -> str:
+    """Reject missing or malformed API responses without logging signed addresses."""
+    if isinstance(value, str):
+        try:
+            parsed = urllib.parse.urlsplit(value)
+            if parsed.scheme in ("https", "http") and parsed.hostname:
+                return value.strip()
+        except ValueError:
+            pass
+    raise AsrRequestError("必剪返回的音频传输地址无效")
+
+
+def transcribe_with_bcut(
+    audio_path: Path, label: str | None = None, *, stop: threading.Event | None = None,
+) -> list[tuple[float, float, str]]:
     """调用 B 站「必剪」云端 ASR。免 key,非官方接口。"""
+    stop = stop or threading.Event()
+
+    def check_stop() -> None:
+        if stop.is_set():
+            raise BcutStopped()
+
+    def request_json(url, **kwargs):
+        check_stop()
+        response, _ = http_json_request(url, **kwargs)
+        code = response.get("code", 0)
+        if code not in (0, "0"):
+            safe_code = str(code) if re.fullmatch(r"-?\d{1,10}", str(code)) else "未知"
+            raise AsrRequestError(f"必剪接口拒绝请求（code={safe_code}）")
+        data = response.get("data")
+        if not isinstance(data, dict):
+            raise AsrRequestError("必剪响应缺少 data")
+        return data
+
+    check_stop()
     file_binary = audio_path.read_bytes()
     headers = {
         "User-Agent": "Bilibili/1.0.0 (https://www.bilibili.com)",
@@ -902,7 +1095,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
 
     suffix = f" ({label})" if label else ""
     log(f"🎙️  调用必剪 BcutASR,免费免配置{suffix}...")
-    create_resp, _ = http_json_request(
+    upload_info = request_json(
         BCUT_API_REQ_UPLOAD,
         method="POST",
         json_body={
@@ -915,14 +1108,20 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
         headers=headers,
         timeout=60,
     )
-    upload_info = create_resp.get("data") or {}
     upload_urls = upload_info.get("upload_urls") or []
-    per_size = int(upload_info.get("per_size") or len(file_binary))
-    if not upload_urls:
-        raise RuntimeError(f"必剪 ASR 未返回上传地址: {create_resp}")
+    if not isinstance(upload_urls, list) or not upload_urls:
+        raise AsrRequestError("必剪未返回上传地址")
+    upload_urls = [checked_bcut_url(url) for url in upload_urls]
+    try:
+        per_size = int(upload_info.get("per_size") or len(file_binary))
+    except (TypeError, ValueError, OverflowError):
+        raise AsrRequestError("必剪返回的分片大小无效") from None
+    if per_size <= 0:
+        raise AsrRequestError("必剪返回的分片大小无效")
 
     etags: list[str] = []
     for idx, upload_url in enumerate(upload_urls):
+        check_stop()
         start = idx * per_size
         end = min((idx + 1) * per_size, len(file_binary))
         log(f"   上传分片 {idx + 1}/{len(upload_urls)}... ", end="")
@@ -938,7 +1137,7 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
             etags.append(etag)
         log("✓")
 
-    commit_resp, _ = http_json_request(
+    commit_data = request_json(
         BCUT_API_COMMIT_UPLOAD,
         method="POST",
         json_body={
@@ -951,103 +1150,151 @@ def transcribe_with_bcut(audio_path: Path, label: str | None = None) -> list[tup
         headers=headers,
         timeout=60,
     )
-    download_url = ((commit_resp.get("data") or {}).get("download_url") or "").strip()
-    if not download_url:
-        raise RuntimeError(f"必剪 ASR 上传提交失败: {commit_resp}")
+    download_url = checked_bcut_url(commit_data.get("download_url"))
 
-    task_resp, _ = http_json_request(
+    task_data = request_json(
         BCUT_API_CREATE_TASK,
         method="POST",
         json_body={"resource": download_url, "model_id": BCUT_MODEL_ID},
         headers=headers,
         timeout=60,
     )
-    task_id = ((task_resp.get("data") or {}).get("task_id") or "").strip()
-    if not task_id:
-        raise RuntimeError(f"必剪 ASR 创建任务失败: {task_resp}")
+    task_id = task_data.get("task_id")
+    if not isinstance(task_id, (str, int)) or not str(task_id).strip():
+        raise AsrRequestError("必剪创建任务失败")
 
-    for poll in range(1, 901):
-        result_resp, _ = http_json_request(
+    started = time.monotonic()
+    interval = 2
+    while time.monotonic() - started < 900:
+        result_data = request_json(
             BCUT_API_QUERY_RESULT,
             params={"model_id": BCUT_MODEL_ID, "task_id": task_id},
             headers=headers,
             timeout=60,
         )
-        result_data = result_resp.get("data") or {}
         state = result_data.get("state")
-        if state == 4:
+        if state in (4, "4"):
             result_text = result_data.get("result") or "{}"
             try:
-                return parse_bcut_segments(json.loads(result_text))
-            except json.JSONDecodeError:
-                raise RuntimeError(f"必剪 ASR 返回结果无法解析: {result_text[:500]}") from None
-        if state in {5, 6, -1}:
-            raise RuntimeError(f"必剪 ASR 任务失败: {result_resp}")
-        if poll % 15 == 0:
-            log(f"   等待识别结果... {poll}s")
-        time.sleep(1)
+                result = json.loads(result_text) if isinstance(result_text, str) else result_text
+                return parse_bcut_segments(result)
+            except (ValueError, TypeError, AttributeError):
+                raise AsrRequestError("必剪识别结果无法解析") from None
+        if state not in (0, 1, 2, 3, "0", "1", "2", "3"):
+            raise AsrRequestError("必剪识别任务失败或返回了未知状态")
+        if stop.wait(interval):
+            raise BcutStopped()
+        interval = min(5, interval + 1)
 
-    raise RuntimeError("必剪 ASR 等待超时。可稍后重试,或改用 --asr-provider jianying。")
+    raise AsrRequestError("必剪识别等待超时")
 
-def transcribe_with_bcut_chunked(
-    settings: Settings,
-    audio_path: Path,
-    duration: float,
-    workdir: Path,
-) -> list[tuple[float, float, str]]:
-    chunk_seconds = settings.free_asr_chunk_minutes * 60
-    if duration <= chunk_seconds:
-        return transcribe_with_bcut(audio_path)
+class RecognitionSession:
+    """One episode, including all of its long-audio parts. Never resume a rejected cloud request."""
 
-    chunks = slice_with_overlap(
-        audio_path,
-        duration,
-        chunk_seconds,
-        settings.free_asr_overlap_seconds,
-        workdir,
-        settings.audio_bitrate,
-    )
-    all_segments: list[tuple[float, float, str] | None] = []
-    ordered_results: list[list[tuple[float, float, str]] | None] = [None] * len(chunks)
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.local_only = settings.asr_provider == "local"
+        self.used_bcut = False
+        self.model = None
 
-    def transcribe_one(idx_chunk):
-        idx, chunk = idx_chunk
-        label = f"{idx + 1}/{len(chunks)} {format_timestamp(chunk.offset)}-{format_timestamp(chunk.offset + chunk.duration)}"
-        segments = transcribe_with_bcut(chunk.path, label=label)
-        return idx, offset_segments(segments, chunk.offset)
+    def local_segments(self, chunk: Chunk) -> list[tuple[float, float, str]]:
+        if self.model is None:
+            self.model = LocalWhisper(self.settings.whisper_model)
+        return self.model.transcribe(str(chunk.path), language=self.settings.whisper_language)
 
-    max_workers = min(settings.free_asr_workers, len(chunks))
-    log(f"🚀 BcutASR 分片并发: {max_workers},切片数 {len(chunks)}")
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {executor.submit(transcribe_one, (idx, chunk)): idx for idx, chunk in enumerate(chunks)}
-        for future in concurrent.futures.as_completed(futures):
-            idx, segments = future.result()
-            ordered_results[idx] = segments
-            log(f"   Bcut 分片 {idx + 1}/{len(chunks)} 完成: {len(segments)} 段")
+    def close(self) -> None:
+        if self.model is not None:
+            self.model.close()
 
-    for segments in ordered_results:
-        if segments:
-            all_segments.extend(segments)
-    merged = merge_overlapped_segments(
-        [segment for segment in all_segments if segment is not None],
-        settings.free_asr_overlap_seconds,
-    )
-    log(f"🔗 BcutASR 合并完成: {len(all_segments)} 段 -> {len(merged)} 段")
-    return merged
+    def cloud_chunks(
+        self, chunks: list[Chunk], results: dict[int, list[tuple[float, float, str]]],
+    ) -> None:
+        stop = threading.Event()
+        queue = iter(enumerate(chunks))
+        lock = threading.Lock()
+
+        def worker() -> None:
+            while not stop.is_set():
+                with lock:
+                    item = next(queue, None)
+                if item is None:
+                    return
+                index, chunk = item
+                label = f"{index + 1}/{len(chunks)}"
+                try:
+                    segments = transcribe_with_bcut(chunk.path, label=label, stop=stop)
+                    if not segments and self.settings.fallback_local:
+                        raise AsrRequestError("必剪分片未返回文字")
+                except BcutStopped:
+                    return
+                except Exception:
+                    stop.set()
+                    raise
+                with lock:
+                    results[index] = segments
+                log(f"   必剪分片 {label} 完成: {len(segments)} 段")
+
+        # At most one job per worker. Queued audio is never handed to the executor.
+        workers = min(self.settings.free_asr_workers, len(chunks))
+        if workers <= 1:
+            worker()
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(worker) for _ in range(workers)]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+
+    def transcribe(self, path: Path, duration: float, workdir: Path) -> list[tuple[float, float, str]]:
+        settings = self.settings
+        chunks = slice_with_overlap(
+            path, duration, settings.free_asr_chunk_minutes * 60,
+            settings.free_asr_overlap_seconds, workdir, settings.audio_bitrate,
+        )
+        results: dict[int, list[tuple[float, float, str]]] = {}
+        if not self.local_only:
+            try:
+                self.cloud_chunks(chunks, results)
+            except AsrRequestError as exc:
+                if not settings.fallback_local:
+                    raise AsrRequestError(
+                        f"必剪请求已停止（{exc}）。请稍后再试，或安装 faster-whisper 后使用 "
+                        "--asr-provider local 本地转录。"
+                    ) from exc
+                self.local_only = True
+                log(f"⚠️ 必剪请求已停止（{exc}），保留本组已完成的 {len(results)} 片，后续使用本机识别。")
+            if results:
+                self.used_bcut = True
+
+        all_segments = []
+        for index, chunk in enumerate(chunks):
+            if index not in results:
+                log(f"本地转录分片 {index + 1}/{len(chunks)}，起点 {format_timestamp(chunk.offset)}")
+                results[index] = self.local_segments(chunk)
+            all_segments.extend(offset_segments(results[index], chunk.offset))
+        if len(chunks) < 2:
+            return all_segments
+        return merge_overlapped_segments(all_segments, settings.free_asr_overlap_seconds)
+
+    def provider(self) -> str:
+        if not self.local_only:
+            return "bcut"
+        return "bcut+local" if self.used_bcut else "local"
+
 
 def transcribe_with_bcut_long_parts(
-    settings: Settings,
+    session: RecognitionSession,
     audio_path: Path,
     duration: float,
     workdir: Path,
 ) -> list[tuple[float, float, str]]:
+    settings = session.settings
     threshold_seconds = settings.long_audio_threshold_minutes * 60
     part_seconds = settings.long_audio_part_minutes * 60
     if (
         settings.long_audio_threshold_minutes <= 0
         or duration <= threshold_seconds
     ):
-        return transcribe_with_bcut_chunked(settings, audio_path, duration, workdir)
+        return session.transcribe(audio_path, duration, workdir)
 
     if settings.long_audio_parts > 1:
         parts = slice_long_audio_parts_by_count(
@@ -1073,7 +1320,7 @@ def transcribe_with_bcut_long_parts(
         part_workdir.mkdir(parents=True, exist_ok=True)
         label = f"part {idx + 1}/{len(parts)} {format_timestamp(part.offset)}-{format_timestamp(part.offset + part.duration)}"
         log(f"Transcribing long-audio {label}")
-        part_segments = transcribe_with_bcut_chunked(settings, part.path, part.duration, part_workdir)
+        part_segments = session.transcribe(part.path, part.duration, part_workdir)
         all_segments.extend(offset_segments(part_segments, part.offset))
         log(f"   Long-audio part {idx + 1}/{len(parts)} done: {len(part_segments)} segments")
 
@@ -1298,9 +1545,13 @@ def transcribe_with_provider(
     duration: float,
     workdir: Path,
 ) -> tuple[list[tuple[float, float, str]], str]:
-    if settings.asr_provider == "bcut":
-        # Only send audio to the selected service, including when a request fails.
-        return transcribe_with_bcut_long_parts(settings, mono_path, duration, workdir), "bcut"
+    if settings.asr_provider in ("bcut", "local"):
+        with closing(RecognitionSession(settings)) as session:
+            if settings.asr_provider == "local":
+                segments = session.transcribe(mono_path, duration, workdir)
+            else:
+                segments = transcribe_with_bcut_long_parts(session, mono_path, duration, workdir)
+            return segments, session.provider()
     if settings.asr_provider == "jianying":
         return transcribe_with_jianying(mono_path, duration), "jianying"
     raise RuntimeError(f"未知 ASR provider: {settings.asr_provider}")
@@ -1308,6 +1559,10 @@ def transcribe_with_provider(
 def provider_display_name(provider: str | Settings) -> str:
     if isinstance(provider, Settings):
         provider = provider.asr_provider
+    if provider == "local":
+        return "faster-whisper (本地)"
+    if provider == "bcut+local":
+        return "BcutASR (必剪) + faster-whisper (本地)"
     if provider == "bcut":
         return "BcutASR (必剪)"
     if provider == "jianying":
@@ -1505,6 +1760,8 @@ def transcribe_episode(
             output_path = Path.cwd() / f"{sanitize_filename(meta.title)}.md"
         output_path.parent.mkdir(parents=True, exist_ok=True)
         model_name = provider_display_name(actual_provider)
+        if actual_provider in ("local", "bcut+local"):
+            model_name += f" / {Path(settings.whisper_model).name}"
         output_paths: tuple[Path, ...]
         if should_split_long_audio_output(settings, duration) and len(segments) > 1:
             first_segments, second_segments, midpoint = split_segments_in_halves(segments, duration)
@@ -2485,14 +2742,6 @@ def rss_sync_feeds(args: argparse.Namespace, config: dict, config_path: Path | N
 def rss_transcribe(args: argparse.Namespace, config: dict, config_path: Path | None) -> int:
     root = library_root(config, args.library_dir, config_path)
     settings = build_settings(args, config)
-    errors = credential_errors(settings)
-    if errors:
-        log("❌ 配置缺少必要凭据:")
-        for error in errors:
-            log(f"   - {error}")
-        return 1
-    if not args.skip_preflight:
-        run_preflight(settings, config_path, None, args.summary)
 
     with closing(open_library(root)) as conn:
         subscription = get_required_subscription(conn, args.name)
@@ -2516,6 +2765,8 @@ def rss_transcribe(args: argparse.Namespace, config: dict, config_path: Path | N
             return 0
         if not episode["audio_url"]:
             raise RuntimeError(f"这期 RSS 没有 audio enclosure,无法转录: {episode['title']}")
+        if not args.skip_preflight:
+            run_preflight(settings, config_path, None, args.summary)
 
         output_path = Path(args.output) if args.output else default_rss_transcript_path(root, subscription["name"], episode)
         source_url = episode["episode_url"] or episode["audio_url"]
@@ -2601,6 +2852,15 @@ def rss_search(args: argparse.Namespace, config: dict, config_path: Path | None 
         print(f"仅显示前 {args.limit} 条，可增大 --limit 查看更多。")
     return 0
 
+def add_asr_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--asr-provider", choices=ASR_PROVIDERS,
+                        help="识别引擎，默认必剪 bcut；local 只在本机识别")
+    parser.add_argument("--fallback-local", action=argparse.BooleanOptionalAction, default=None,
+                        help="必剪请求失败后用本机模型完成未处理的分片，默认关闭")
+    parser.add_argument("--whisper-model", help="本地模型名（默认 small）或已下载的模型目录")
+    parser.add_argument("--whisper-language", help="本地语音语言，如 zh、en，默认 auto 自动检测")
+
+
 def rss_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="python transcribe.py rss",
@@ -2632,8 +2892,7 @@ def rss_main(argv: list[str]) -> int:
     transcribe_parser.add_argument("--output", "-o", default=None, help="输出 Markdown 路径")
     transcribe_parser.add_argument("--segment-seconds", type=int, default=None,
                                    help=f"分段时长(秒),默认 {DEFAULT_SEGMENT_SECONDS}")
-    transcribe_parser.add_argument("--asr-provider", choices=ASR_PROVIDERS, default=None,
-                                   help=f"ASR 引擎,默认 {DEFAULT_ASR_PROVIDER}; bcut/jianying 免费免配置")
+    add_asr_options(transcribe_parser)
     transcribe_parser.add_argument("--free-asr-chunk-minutes", type=int, default=None,
                                    help=f"免费 ASR 长音频切片分钟数,默认 {DEFAULT_FREE_ASR_CHUNK_MINUTES}")
     transcribe_parser.add_argument("--free-asr-overlap-seconds", type=int, default=None,
@@ -2725,15 +2984,16 @@ def main() -> int:
         return rss_main(sys.argv[2:])
 
     parser = argparse.ArgumentParser(
-        description="小宇宙播客 → Markdown 文字稿(默认必剪免费 ASR)",
+        description="小宇宙播客 → Markdown 文字稿（默认必剪，可选本地 Whisper）",
     )
     parser.add_argument("url", nargs="?", help="小宇宙 episode 链接")
-    parser.add_argument("--init", action="store_true",
-                        help="按默认值生成 config.json 后退出")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--init", action="store_true", help="按默认值生成 config.json 后退出")
+    actions.add_argument("--prepare-local", action="store_true",
+                         help="准备本地 Whisper 模型，用静音试跑并显示所用设备（CUDA 或 CPU）")
     parser.add_argument("--force", action="store_true",
                         help="配合 --init 覆盖已存在的配置文件")
-    parser.add_argument("--preflight-only", action="store_true",
-                        help="只运行启动前自检,不下载和转录")
+    actions.add_argument("--preflight-only", action="store_true", help="只自检，不下载音频或模型")
     parser.add_argument("--skip-preflight", action="store_true",
                         help="跳过启动前自检")
     parser.add_argument("--config", default=None,
@@ -2741,8 +3001,7 @@ def main() -> int:
     parser.add_argument("--output", "-o", default=None, help="输出文件路径")
     parser.add_argument("--segment-seconds", type=int, default=None,
                         help=f"分段时长(秒),默认 {DEFAULT_SEGMENT_SECONDS}")
-    parser.add_argument("--asr-provider", choices=ASR_PROVIDERS, default=None,
-                        help=f"ASR 引擎,默认 {DEFAULT_ASR_PROVIDER}; bcut/jianying 免费免配置")
+    add_asr_options(parser)
     parser.add_argument("--free-asr-chunk-minutes", type=int, default=None,
                         help=f"免费 ASR 长音频切片分钟数,默认 {DEFAULT_FREE_ASR_CHUNK_MINUTES}")
     parser.add_argument("--free-asr-overlap-seconds", type=int, default=None,
@@ -2784,6 +3043,16 @@ def main() -> int:
     if config_path:
         log(f"⚙️  配置文件: {config_path.resolve()}")
 
+    if args.prepare_local:
+        try:
+            with closing(LocalWhisper(settings.whisper_model)) as model:
+                model.transcribe(None)
+        except Exception as exc:
+            log(f"❌ {exc}")
+            return 1
+        log(f"✅ 本地模型已就绪（{model.device_label}），转录时可使用 --asr-provider local")
+        return 0
+
     if args.preflight_only:
         try:
             run_preflight(settings, config_path, args.url, args.summary)
@@ -2795,13 +3064,6 @@ def main() -> int:
 
     if not args.url:
         parser.error("缺少小宇宙 episode 链接。生成配置请用 --init。")
-
-    errors = credential_errors(settings)
-    if errors:
-        log("❌ 配置缺少必要凭据:")
-        for error in errors:
-            log(f"   - {error}")
-        return 1
 
     preflight_meta: EpisodeMeta | None = None
     if not args.skip_preflight:

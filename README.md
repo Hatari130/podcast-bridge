@@ -83,7 +83,47 @@ python transcribe.py --preflight-only
 也可以将完整的 `podcast-bridge/` 目录放入助手的技能目录，或在兼容客户端导入 [`.skill` 文件](podcast-bridge.skill)。免安装体验可使用 [Socialistic 第三方入口](https://socialistic.ai/zh/skill/podcast-bridge-30f58b?utm_source=github&utm_medium=readme&utm_campaign=20261209-audio-transcription&utm_content=hyperlink)，请先查看其数据处理说明。
 
 > [!IMPORTANT]
-> **转录会将音频发送至云端。** 默认使用必剪（`bcut`），无需填写 API Key。请只处理有权上传的音频。非官方接口可能限流或变更，必剪失败时会停止，不会自动切换服务。
+> 默认使用必剪（`bcut`）云端识别，无需 API Key。请只处理有权上传的音频。若经常遇到 **HTTP 412 / 429**，或希望音频留在本机，建议使用[本地转录](#本地转录)。
+
+## 本地转录
+
+小宇宙单集和 RSS 选集都能用 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 在本机识别，无需上传音频。脚本自动检测 **NVIDIA CUDA**，可用时启用显卡加速（优先 FP16），否则使用 **CPU（INT8）**。
+
+```bash
+python -m pip install "faster-whisper>=1.1,<2"
+python transcribe.py --prepare-local --whisper-model small
+```
+
+第二条命令用一小段静音试跑模型，日志会显示实际使用的 `CUDA` 或 `CPU`。`--preflight-only` 不加载模型。首次使用模型名时需要从 Hugging Face 下载模型，获取节目页面和音频仍需联网。
+
+> [!TIP]
+> **有 NVIDIA 显卡却显示 CPU？** 请按 [faster-whisper 的 GPU 指南](https://github.com/SYSTRAN/faster-whisper#gpu) 检查驱动及与 CTranslate2 版本匹配的 cuBLAS、cuDNN，再运行 `--prepare-local`。
+
+准备好后，在转录命令末尾加 `--asr-provider local` 即可。下面的示例请换成你本机的单集 ID。
+
+```bash
+python transcribe.py rss transcribe "硅谷101" "#3" --asr-provider local --chapters
+```
+
+必剪失败后切到本地时也会自动选择设备。无论哪种方式，若 CUDA 加载模型或推理失败，脚本会保留已完成的分片，用 CPU 重试当前分片并处理本集余下内容，不再上传音频。
+
+<details>
+<summary><strong>设为默认，或在必剪失败时切到本地</strong></summary>
+
+在仓库根目录新建 `config.json`，已有配置时合并以下字段。默认多语言模型为 `small`，可改为 `tiny` 或完整的本地模型目录。纯中文节目可加 `"whisper_language": "zh"`，省略时自动检测。
+
+```json
+{
+  "asr_provider": "local",
+  "whisper_model": "small"
+}
+```
+
+想先用必剪，可改用 `"asr_provider": "bcut"` 和 `"fallback_local": true`，或在命令末尾加 `--asr-provider bcut --fallback-local`。请先按上面的步骤准备本地模型。
+
+遇到 HTTP 412、429 或必剪接口、网络错误，脚本会停止向必剪发起新请求，保留本次已完成的分片，在本机依次处理剩余部分。此时部分音频可能已经上传。自动切到本地默认关闭，可用 `--no-fallback-local` 临时关闭配置中的选项。脚本不会自动切换到剪映。
+
+</details>
 
 ## 小宇宙单集
 
@@ -93,7 +133,7 @@ python transcribe.py --preflight-only
 python transcribe.py --preflight-only "https://www.xiaoyuzhoufm.com/episode/6a2be5da43a22a695582ad20"
 ```
 
-准备好上传音频后，运行下面的命令。`-o` 指定输出文件，省略后会在当前目录用节目标题命名。
+`-o` 指定输出文件，省略后会在当前目录用单集标题命名。下面的命令使用当前配置，默认上传到必剪。要在本机识别，请加 `--asr-provider local`。
 
 ```bash
 python transcribe.py "https://www.xiaoyuzhoufm.com/episode/6a2be5da43a22a695582ad20" --chapters -o "访谈.md"
@@ -247,9 +287,16 @@ python transcribe.py rss --config "./data/config.json" subs
 </details>
 
 <details>
-<summary>转录超时、接口限流或 Windows 终端乱码</summary>
+<summary>必剪返回 HTTP 412、429 或转录超时</summary>
 
-转录超时可以稍后重试，或加 `--free-asr-workers 1` 降低并发。终端乱码可试 `python -X utf8 transcribe.py rss subs`。
+先暂停请求，稍后再试，或改用[本地转录](#本地转录)。必剪默认一次处理一个分片。已有配置中的 `free_asr_workers` 仍会生效，可用 `--free-asr-workers 1` 临时降低并发。
+
+</details>
+
+<details>
+<summary>Windows 终端乱码</summary>
+
+可试 `python -X utf8 transcribe.py rss subs`。
 
 </details>
 
