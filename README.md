@@ -87,18 +87,25 @@ python transcribe.py --preflight-only
 
 ## 本地转录
 
-小宇宙单集和 RSS 选集都支持 [faster-whisper](https://github.com/SYSTRAN/faster-whisper)。它在本机 CPU 上识别音频，无需上传。首次使用模型名时需要从 Hugging Face 下载模型，获取节目页面和音频仍需联网。
+小宇宙单集和 RSS 选集都能用 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) 在本机识别，无需上传音频。脚本自动检测 **NVIDIA CUDA**，可用时启用显卡加速（优先 FP16），否则使用 **CPU（INT8）**。
 
 ```bash
 python -m pip install "faster-whisper>=1.1,<2"
 python transcribe.py --prepare-local --whisper-model small
 ```
 
-第二条命令会下载并试载模型，无需提供音频。准备好后，在转录命令末尾加 `--asr-provider local` 即可。下面的示例请换成你本机的单集 ID。
+第二条命令用一小段静音试跑模型，日志会显示实际使用的 `CUDA` 或 `CPU`。`--preflight-only` 不加载模型。首次使用模型名时需要从 Hugging Face 下载模型，获取节目页面和音频仍需联网。
+
+> [!TIP]
+> **有 NVIDIA 显卡却显示 CPU？** 请按 [faster-whisper 的 GPU 指南](https://github.com/SYSTRAN/faster-whisper#gpu) 检查驱动及与 CTranslate2 版本匹配的 cuBLAS、cuDNN，再运行 `--prepare-local`。
+
+准备好后，在转录命令末尾加 `--asr-provider local` 即可。下面的示例请换成你本机的单集 ID。
 
 ```bash
 python transcribe.py rss transcribe "硅谷101" "#3" --asr-provider local --chapters
 ```
+
+必剪失败后切到本地时也会自动选择设备。无论哪种方式，若 CUDA 加载模型或推理失败，脚本会保留已完成的分片，用 CPU 重试当前分片并处理本集余下内容，不再上传音频。
 
 <details>
 <summary><strong>设为默认，或在必剪失败时切到本地</strong></summary>

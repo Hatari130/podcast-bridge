@@ -43,6 +43,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -502,7 +503,7 @@ def run_preflight(
         try:
             whisper_model_class()
             role = "本地接替" if settings.fallback_local else "本地识别"
-            log(f"   ✓ {role}: faster-whisper / {settings.whisper_model}（未加载模型，可用 --prepare-local 试载）")
+            log(f"   ✓ {role}: faster-whisper / {settings.whisper_model}（未加载模型，可用 --prepare-local 试跑并确认设备）")
         except RuntimeError as exc:
             errors.append(str(exc))
 
@@ -623,8 +624,7 @@ def whisper_model_class():
     return WhisperModel
 
 
-def load_whisper_model(name: str):
-    model_cls = whisper_model_class()
+def resolve_whisper_model(name: str) -> str:
     path = Path(name).expanduser()
 
     def missing_files(directory: Path) -> list[str]:
@@ -633,7 +633,6 @@ def load_whisper_model(name: str):
             missing.append("vocabulary.txt 或 vocabulary.json")
         return missing
 
-    log(f"加载本地 Whisper 模型: {name}（CPU / int8）")
     if not path.is_dir():
         if "/" in name or "\\" in name or path.is_absolute():
             raise RuntimeError(f"找不到本地模型目录: {path}")
@@ -657,13 +656,94 @@ def load_whisper_model(name: str):
     missing = missing_files(path)
     if missing:
         raise RuntimeError(f"本地模型目录不完整: {path}，缺少 {', '.join(missing)}")
+    return str(path.resolve())
+
+
+def cuda_compute_type() -> str | None:
+    """Ask the same runtime that faster-whisper uses, without requiring PyTorch."""
     try:
-        return model_cls(str(path.resolve()), device="cpu", compute_type="int8", local_files_only=True)
-    except Exception as exc:
-        raise RuntimeError(
-            f"无法加载本地 Whisper 模型（{type(exc).__name__}）。请核对模型名、网络或已下载的模型目录，"
-            "使用 --prepare-local --whisper-model <模型名或路径> 检查。"
-        ) from exc
+        import ctranslate2
+        if ctranslate2.get_cuda_device_count() > 0:
+            types = ctranslate2.get_supported_compute_types("cuda")
+            return "float16" if "float16" in types else "auto"
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError, MemoryError) as exc:
+        log(f"CUDA 检测失败（{type(exc).__name__}），改用 CPU。")
+    return None
+
+
+def whisper_segments(model, audio: str | None, language: str | None) -> list[tuple[float, float, str]]:
+    if audio is None:
+        # --prepare-local must exercise native libraries loaded only at first inference.
+        import numpy as np
+        silence = np.zeros(16000, dtype=np.float32)
+        segments, _ = model.transcribe(silence, language="en", beam_size=1, vad_filter=False)
+    else:
+        segments, _ = model.transcribe(audio, language=language, vad_filter=True)
+    # Inference is lazy. Publish a chunk only after the whole iterator succeeds.
+    return [(s.start, s.end, s.text.strip()) for s in segments if s.text.strip()]
+
+
+@lru_cache(maxsize=1)
+def _cuda_model(path: str, compute_type: str):
+    try:
+        return whisper_model_class()(path, device="cuda", compute_type=compute_type, local_files_only=True)
+    except ValueError as exc:
+        # Unsupported computation types can fail here. Invalid transcription options should propagate.
+        raise RuntimeError("CUDA 模型初始化失败") from exc
+
+
+def _cuda_segments(path: str, compute_type: str, audio: str | None, language: str | None):
+    return whisper_segments(_cuda_model(path, compute_type), audio, language)
+
+
+class LocalWhisper:
+    """One local model per episode. A native CUDA crash must not take down the CLI."""
+
+    def __init__(self, name: str):
+        self.model_cls = whisper_model_class()
+        self.path = resolve_whisper_model(name)
+        self.cuda_precision = cuda_compute_type()
+        self.worker = None
+        self.cpu = None
+        log(f"加载本地 Whisper 模型: {name}")
+        if not self.cuda_precision:
+            self._load_cpu()
+
+    @property
+    def device_label(self) -> str:
+        return "CPU / int8" if self.cpu is not None else f"CUDA / {self.cuda_precision}"
+
+    def _load_cpu(self) -> None:
+        try:
+            self.cpu = self.model_cls(self.path, device="cpu", compute_type="int8", local_files_only=True)
+        except Exception as exc:
+            raise RuntimeError(
+                f"无法加载本地 Whisper 模型（{type(exc).__name__}）。请核对已下载的模型目录，"
+                "使用 --prepare-local --whisper-model <模型名或路径> 检查。"
+            ) from exc
+        log(f"本地识别设备: {self.device_label}")
+
+    def close(self) -> None:
+        if self.worker is not None:
+            self.worker.shutdown()
+            self.worker = None
+
+    def transcribe(self, audio: str | None, language: str | None = None) -> list[tuple[float, float, str]]:
+        if self.cpu is None:
+            try:
+                if self.worker is None:
+                    import multiprocessing
+                    log(f"本地识别设备: {self.device_label}")
+                    # CUDA cannot safely reuse a forked context. Keep one spawned worker across chunks.
+                    self.worker = concurrent.futures.ProcessPoolExecutor(
+                        max_workers=1, mp_context=multiprocessing.get_context("spawn")
+                    )
+                return self.worker.submit(_cuda_segments, self.path, self.cuda_precision, audio, language).result()
+            except (ImportError, RuntimeError, OSError, MemoryError) as exc:
+                self.close()
+                log(f"⚠️ 在 CUDA 上处理失败（{type(exc).__name__}），本次改用 CPU 重试。")
+            self._load_cpu()
+        return whisper_segments(self.cpu, audio, language)
 
 
 class AsrRequestError(RuntimeError):
@@ -1119,14 +1199,12 @@ class RecognitionSession:
 
     def local_segments(self, chunk: Chunk) -> list[tuple[float, float, str]]:
         if self.model is None:
-            self.model = load_whisper_model(self.settings.whisper_model)
-        segments, _ = self.model.transcribe(
-            str(chunk.path),
-            language=self.settings.whisper_language,
-            vad_filter=True,
-        )
-        # faster-whisper starts inference when its generator is consumed.
-        return [(s.start, s.end, s.text.strip()) for s in segments if s.text.strip()]
+            self.model = LocalWhisper(self.settings.whisper_model)
+        return self.model.transcribe(str(chunk.path), language=self.settings.whisper_language)
+
+    def close(self) -> None:
+        if self.model is not None:
+            self.model.close()
 
     def cloud_chunks(
         self, chunks: list[Chunk], results: dict[int, list[tuple[float, float, str]]],
@@ -1468,12 +1546,12 @@ def transcribe_with_provider(
     workdir: Path,
 ) -> tuple[list[tuple[float, float, str]], str]:
     if settings.asr_provider in ("bcut", "local"):
-        session = RecognitionSession(settings)
-        if settings.asr_provider == "local":
-            segments = session.transcribe(mono_path, duration, workdir)
-        else:
-            segments = transcribe_with_bcut_long_parts(session, mono_path, duration, workdir)
-        return segments, session.provider()
+        with closing(RecognitionSession(settings)) as session:
+            if settings.asr_provider == "local":
+                segments = session.transcribe(mono_path, duration, workdir)
+            else:
+                segments = transcribe_with_bcut_long_parts(session, mono_path, duration, workdir)
+            return segments, session.provider()
     if settings.asr_provider == "jianying":
         return transcribe_with_jianying(mono_path, duration), "jianying"
     raise RuntimeError(f"未知 ASR provider: {settings.asr_provider}")
@@ -2912,7 +2990,7 @@ def main() -> int:
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--init", action="store_true", help="按默认值生成 config.json 后退出")
     actions.add_argument("--prepare-local", action="store_true",
-                         help="下载或加载本地 Whisper 模型后退出，不读取节目音频")
+                         help="准备本地 Whisper 模型，用静音试跑并显示所用设备（CUDA 或 CPU）")
     parser.add_argument("--force", action="store_true",
                         help="配合 --init 覆盖已存在的配置文件")
     actions.add_argument("--preflight-only", action="store_true", help="只自检，不下载音频或模型")
@@ -2967,11 +3045,12 @@ def main() -> int:
 
     if args.prepare_local:
         try:
-            load_whisper_model(settings.whisper_model)
-        except RuntimeError as exc:
+            with closing(LocalWhisper(settings.whisper_model)) as model:
+                model.transcribe(None)
+        except Exception as exc:
             log(f"❌ {exc}")
             return 1
-        log("✅ 本地模型已就绪，转录时可使用 --asr-provider local")
+        log(f"✅ 本地模型已就绪（{model.device_label}），转录时可使用 --asr-provider local")
         return 0
 
     if args.preflight_only:

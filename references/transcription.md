@@ -36,14 +36,16 @@ Preflight checks `ffmpeg`, `ffprobe`, provider configuration and, when a URL is 
 
 ## Local transcription and recovery
 
-Use `--asr-provider local` when the user wants to keep audio on the machine or avoid relying on cloud ASR. Local recognition runs on CPU with INT8 using [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Fetching the episode page, feed and audio still requires network access.
+Use `--asr-provider local` to transcribe with [faster-whisper](https://github.com/SYSTRAN/faster-whisper) without uploading audio. Fetching the episode page, feed and audio still requires network access.
 
 ```bash
 python -m pip install "faster-whisper>=1.1,<2"
 python transcribe.py --prepare-local --whisper-model small
 ```
 
-`--prepare-local` loads the model without processing an episode. A model name may require a first download from Hugging Face. To avoid that download, set `--whisper-model` to a complete local CTranslate2 Whisper model directory. The same model choice applies to preparation and transcription, so repeat the option or save `whisper_model` in `config.json`.
+`--prepare-local` runs inference on a short silent sample and reports the device used. `--preflight-only` skips model loading. A model name may require a first download from Hugging Face. To avoid that download, set `--whisper-model` to a complete local CTranslate2 Whisper model directory. The same model choice applies to preparation and transcription, so repeat the option or save `whisper_model` in `config.json`.
+
+Both local mode and local recovery after a Bcut failure automatically use NVIDIA CUDA when available, preferring FP16. Otherwise they use CPU INT8. For GPU acceleration, check the driver and the cuBLAS and cuDNN versions in the [faster-whisper GPU guide](https://github.com/SYSTRAN/faster-whisper#gpu). If CUDA model loading or inference fails, the script keeps completed chunks, retries the current chunk on CPU and uses CPU for the rest of the episode without further uploads.
 
 ```bash
 python transcribe.py "<episode-url>" --asr-provider local --whisper-language zh --chapters

@@ -7,7 +7,9 @@ import tempfile
 import threading
 import unittest
 import urllib.error
-from contextlib import redirect_stderr
+from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,10 +28,8 @@ class RecoveryTests(unittest.TestCase):
         self.args = argparse.Namespace(segment_seconds=None, output=None, keep_audio=None, audio_bitrate=None)
         self.settings = app.build_settings(self.args, {})
         self.model = Mock()
-        self.model.transcribe.side_effect = lambda *a, **kw: (
-            iter([SimpleNamespace(start=1.25, end=4, text=" local ")]), None
-        )
-        self.load = self.enter_patch(patch.object(app, "load_whisper_model", return_value=self.model))
+        self.model.transcribe.return_value = [(1.25, 4, "local")]
+        self.load = self.enter_patch(patch.object(app, "LocalWhisper", return_value=self.model))
         self.urlopen = self.enter_patch(patch.object(app.urllib.request, "urlopen", side_effect=AssertionError("network")))
         self.jianying = self.enter_patch(patch.object(app, "transcribe_with_jianying", side_effect=AssertionError("cloud")))
         self.stderr = io.StringIO()
@@ -187,6 +187,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([s[0] for s in segments], [1.25, 591.25])
         self.load.assert_called_once()
         self.assertEqual(self.model.transcribe.call_args.kwargs["language"], "zh")
+        self.model.close.assert_called_once_with()
         self.urlopen.assert_not_called()
 
     def test_ordinary_local_processing_errors_do_not_switch_providers(self):
@@ -222,6 +223,8 @@ class RecoveryTests(unittest.TestCase):
             sys.argv = ["transcribe.py", "--prepare-local", "--whisper-model", "tiny"]
             self.assertEqual(app.main(), 0)
             self.load.assert_called_once_with("tiny")
+            self.model.transcribe.assert_called_once_with(None)
+            self.model.close.assert_called_once_with()
         self.urlopen.assert_not_called()
 
 class ModelLoadingTests(unittest.TestCase):
@@ -231,9 +234,12 @@ class ModelLoadingTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.download = Mock()
         self.model_cls = Mock()
+        self.runtime = Mock()
+        self.runtime.get_cuda_device_count.return_value = 0
         deps = patch.dict(sys.modules, {
             "faster_whisper": SimpleNamespace(WhisperModel=self.model_cls),
             "faster_whisper.utils": SimpleNamespace(download_model=self.download),
+            "ctranslate2": self.runtime,
         })
         deps.start()
         self.addCleanup(deps.stop)
@@ -241,29 +247,161 @@ class ModelLoadingTests(unittest.TestCase):
             (self.root / file).touch()
 
     def test_explicit_model_is_local_even_if_incomplete(self):
-        app.load_whisper_model(str(self.root))
+        app.LocalWhisper(str(self.root))
+        self.runtime.get_supported_compute_types.assert_not_called()
         self.model_cls.assert_called_once_with(
             str(self.root.resolve()), device="cpu", compute_type="int8", local_files_only=True
         )
         (self.root / "tokenizer.json").unlink()
         with self.assertRaisesRegex(RuntimeError, "tokenizer.json"):
-            app.load_whisper_model(str(self.root))
+            app.LocalWhisper(str(self.root))
         with self.assertRaisesRegex(RuntimeError, "找不到"):
-            app.load_whisper_model(str(self.root / "missing"))
+            app.LocalWhisper(str(self.root / "missing"))
         self.download.assert_not_called()
+
+    def test_device_probe_failure_uses_cpu(self):
+        self.runtime.get_cuda_device_count.side_effect = RuntimeError("driver unavailable")
+        app.LocalWhisper(str(self.root))
+        self.assertEqual(self.model_cls.call_args.kwargs["device"], "cpu")
+
+    def fake_gpu(self, types=("float16", "float32")):
+        """Run the worker function inline so tests don't require CUDA, NumPy or a model."""
+        self.runtime.get_cuda_device_count.return_value = 1
+        self.runtime.get_supported_compute_types.return_value = set(types)
+        self.addCleanup(app._cuda_model.cache_clear)
+        executor = patch.object(app.concurrent.futures, "ProcessPoolExecutor")
+        worker = executor.start().return_value
+        self.addCleanup(executor.stop)
+
+        def submit(fn, *args):
+            future = Future()
+            try:
+                future.set_result(fn(*args))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+        worker.submit.side_effect = submit
+        return worker
+
+    def test_cuda_uses_fp16_and_reuses_one_model(self):
+        worker = self.fake_gpu()
+        gpu = self.model_cls.return_value
+        gpu.transcribe.side_effect = lambda *a, **kw: (
+            iter([SimpleNamespace(start=1, end=2, text=" speech ")]), None
+        )
+        with closing(app.LocalWhisper(str(self.root))) as model:
+            for name in ("first", "second"):
+                self.assertEqual(model.transcribe(name, language="zh"), [(1, 2, "speech")])
+                gpu.transcribe.assert_called_with(name, language="zh", vad_filter=True)
+            self.assertEqual(model.device_label, "CUDA / float16")
+        self.model_cls.assert_called_once_with(
+            str(self.root.resolve()), device="cuda", compute_type="float16", local_files_only=True
+        )
+        worker.shutdown.assert_called_once()
+        self.download.assert_not_called()
+
+    def test_prepare_checks_inference_without_vad_even_on_older_gpu(self):
+        self.fake_gpu(types=("float32",))
+        numpy = Mock()
+        segments = iter([SimpleNamespace(start=0, end=1, text="")])
+        self.model_cls.return_value.transcribe.return_value = (segments, None)
+        with patch.dict(sys.modules, {"numpy": numpy}), closing(app.LocalWhisper(str(self.root))) as model:
+            model.transcribe(None)
+        self.assertEqual(self.model_cls.call_args.kwargs["compute_type"], "auto")
+        numpy.zeros.assert_called_once_with(16000, dtype=numpy.float32)
+        self.model_cls.return_value.transcribe.assert_called_once_with(
+            numpy.zeros.return_value, language="en", beam_size=1, vad_filter=False
+        )
+        self.assertEqual(list(segments), [])
+
+    def test_cuda_load_failure_reuses_same_cached_path_on_cpu(self):
+        self.fake_gpu()
+        self.download.return_value = str(self.root)
+        cpu = Mock()
+        cpu.transcribe.return_value = (iter([]), None)
+        self.model_cls.side_effect = [OSError("missing CUDA library"), cpu]
+        with closing(app.LocalWhisper("small")) as model:
+            self.assertEqual(model.transcribe("audio"), [])
+            self.assertEqual(model.device_label, "CPU / int8")
+        self.download.assert_called_once_with("small", local_files_only=True)
+        self.assertEqual(self.model_cls.call_args_list, [
+            call(str(self.root.resolve()), device="cuda", compute_type="float16", local_files_only=True),
+            call(str(self.root.resolve()), device="cpu", compute_type="int8", local_files_only=True),
+        ])
+
+    def test_unsupported_cuda_compute_type_or_allocation_failure_uses_cpu(self):
+        self.fake_gpu()
+        for error in (ValueError("unsupported compute type"), MemoryError()):
+            with self.subTest(error=error):
+                cpu = Mock()
+                cpu.transcribe.return_value = (iter([]), None)
+                self.model_cls.side_effect = [error, cpu]
+                with closing(app.LocalWhisper(str(self.root))) as model:
+                    model.transcribe("audio")
+                    self.assertEqual(model.device_label, "CPU / int8")
+
+    def test_invalid_language_propagates_without_retrying_on_cpu(self):
+        worker = self.fake_gpu()
+        self.model_cls.return_value.transcribe.side_effect = ValueError("invalid language")
+        with closing(app.LocalWhisper(str(self.root))) as model, self.assertRaisesRegex(ValueError, "language"):
+            model.transcribe("audio", language="zz")
+        self.model_cls.assert_called_once()
+        worker.shutdown.assert_called_once()
+
+    def test_cuda_failure_during_iteration_retries_only_unfinished_chunks(self):
+        worker = self.fake_gpu()
+        gpu, cpu = Mock(), Mock()
+        self.model_cls.side_effect = [gpu, cpu]
+
+        def partial():
+            yield SimpleNamespace(start=1, end=2, text="discard me")
+            raise RuntimeError("CUDA out of memory")
+
+        gpu.transcribe.side_effect = [
+            (iter([SimpleNamespace(start=1, end=2, text="GPU")]), None), (partial(), None)
+        ]
+        cpu.transcribe.side_effect = lambda *a, **kw: (
+            iter([SimpleNamespace(start=1, end=2, text="CPU")]), None
+        )
+        args = argparse.Namespace(segment_seconds=None, output=None, keep_audio=None, audio_bitrate=None)
+        settings = app.build_settings(args, {"fallback_local": True, "whisper_model": str(self.root)})
+        chunks = [app.Chunk(self.root / str(i), i * 590, 600) for i in range(4)]
+        with (
+            patch.object(app, "slice_with_overlap", return_value=chunks),
+            patch.object(app, "transcribe_with_bcut", side_effect=[
+                [(1, 2, "cloud")], app.AsrRequestError("HTTP 412")
+            ]) as cloud,
+        ):
+            rows, provider = app.transcribe_with_provider(settings, self.root / "episode", 2370, self.root)
+        self.assertEqual(provider, "bcut+local")
+        self.assertEqual(rows, [(1, 2, "cloud"), (591, 592, "GPU"), (1181, 1182, "CPU"), (1771, 1772, "CPU")])
+        self.assertEqual(cloud.call_count, 2)
+        self.assertEqual(gpu.transcribe.call_count, 2)
+        self.assertEqual([c.args[0] for c in cpu.transcribe.call_args_list], [str(c.path) for c in chunks[2:]])
+        worker.shutdown.assert_called_once()
+
+    def test_native_worker_exit_retries_once_and_propagates_cpu_failure(self):
+        worker = self.fake_gpu()
+        worker.submit.side_effect = BrokenProcessPool("CUDA abort")
+        self.model_cls.return_value.transcribe.side_effect = RuntimeError("CPU failed")
+        with closing(app.LocalWhisper(str(self.root))) as model, self.assertRaisesRegex(RuntimeError, "CPU failed"):
+            model.transcribe("audio")
+        worker.shutdown.assert_called_once()
+        self.model_cls.return_value.transcribe.assert_called_once()
 
     def test_named_model_reuses_cache(self):
         self.download.return_value = str(self.root)
-        app.load_whisper_model("small")
+        app.LocalWhisper("small")
         self.download.assert_called_once_with("small", local_files_only=True)
 
     def test_incomplete_vocabulary_is_detected_before_loading_model(self):
         (self.root / "vocabulary.txt").unlink()
         with self.assertRaisesRegex(RuntimeError, "vocabulary"):
-            app.load_whisper_model(str(self.root))
+            app.LocalWhisper(str(self.root))
         self.model_cls.assert_not_called()
         (self.root / "vocabulary.json").touch()
-        app.load_whisper_model(str(self.root))
+        app.LocalWhisper(str(self.root))
         self.model_cls.assert_called_once()
 
     def test_download_missing_or_interrupted_snapshot(self):
@@ -271,5 +409,5 @@ class ModelLoadingTests(unittest.TestCase):
             with self.subTest(miss=miss):
                 self.download.reset_mock()
                 self.download.side_effect = [miss, str(self.root)]
-                app.load_whisper_model("small")
+                app.LocalWhisper("small")
                 self.assertEqual(self.download.call_args_list, [call("small", local_files_only=True), call("small")])

@@ -12,6 +12,8 @@ Use this reference when commands fail, output encoding breaks, or the user asks 
 | Bcut timeout, API error or a failure partway through a long episode | Before starting a new run, prepare the local model and select `--asr-provider local`. If cloud upload is acceptable, `--asr-provider bcut --fallback-local` lets the same run finish missing chunks locally. |
 | Missing local dependency | In the Python environment used to run the script, run `python -m pip install "faster-whisper>=1.1,<2"`. |
 | Whisper model cannot load | Run `python transcribe.py --prepare-local --whisper-model small`. Check Hugging Face connectivity on first use or pass a complete local CTranslate2 model directory. Preflight alone does not load the model. |
+| NVIDIA GPU present but the log shows CPU | Check the driver and [cuBLAS and cuDNN requirements](https://github.com/SYSTRAN/faster-whisper#gpu) for the installed CTranslate2 version. Run `python transcribe.py --prepare-local` with the same model to test inference and confirm the device. |
+| CUDA fails during transcription | Let the script retry the current chunk on CPU. It keeps completed chunks and finishes this episode locally. If GPU memory ran out, free some GPU memory or select a smaller model for the next run. |
 | JianYingASR timeout or failure | Retry later. Never switch to another cloud provider without the user's consent. |
 | HTTP 429 | Rate limited; retry later. |
 | `ffmpeg Invalid data` | Audio download may be incomplete; rerun. |
@@ -47,5 +49,5 @@ python -X utf8 -c "import sys; sys.stdout.reconfigure(encoding='utf-8'); print('
 - Transcription does not reliably identify speakers.
 - Automatic chapters and summaries are first drafts; important content may need human review.
 - Default ASR uses a non-official Bcut cloud interface. It is free and configuration-free, but may be affected by interface changes or rate limits.
-- Local transcription runs on the CPU. Local mode still downloads episode audio, and named models may need a download on first use. Bcut fallback may have uploaded audio before switching to local recognition.
+- Local mode still downloads episode audio, and named models may need a download on first use. Bcut fallback may have uploaded audio before switching to local recognition.
 - Long audio runtime depends on episode length, hardware, ASR provider, network and cloud limits.

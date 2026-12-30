@@ -56,7 +56,7 @@ python transcribe.py rss search "<podcast-name>" "<topic>" --days 90
 python transcribe.py rss transcribe "<podcast-name>" "#12" --chapters
 ```
 
-本地识别使用可选的 `faster-whisper`。安装和准备模型请参考 [转录指南](references/transcription.md)。`--preflight-only` 不下载模型，`--prepare-local` 会试载模型，必要时联网下载。
+本地识别和必剪失败后的本地接替都使用可选的 `faster-whisper`。脚本自动选择 NVIDIA CUDA 或 CPU。若 CUDA 加载模型或推理失败，保留已完成的分片，用 CPU 从当前分片继续，不再上传音频。`--preflight-only` 不加载模型。`--prepare-local` 必要时下载模型，用一小段静音试跑并显示实际使用的设备。安装说明见[转录指南](references/transcription.md)。
 
 在其他目录运行时使用 `transcribe.py` 的绝对路径。为避免混用不同工作目录的数据库，可在 `rss` 和子命令之间指定 `--config <绝对配置路径>`。
 
